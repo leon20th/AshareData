@@ -1,8 +1,9 @@
 import numpy as np
 from AshareData.utils.exchanges_utils import a_open, stock_utils
 
-def get_code_price_limit(codes, isST, isNew):
-    return [stock_utils.get_price_limit(code, is_st, is_new) for code, is_st, is_new in zip(codes, isST, isNew)]
+def get_code_price_limit(codes, isST, isNew, dates=None):
+    dates = dates if dates is not None else [None] * len(codes)
+    return [stock_utils.get_price_limit(c, s, n, d) for c, s, n, d in zip(codes, isST, isNew, dates)]
 
 def get_trade_date_idx(dates):
     return [a_open.get_trade_date_idx(d) for d in dates]

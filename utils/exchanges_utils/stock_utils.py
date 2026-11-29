@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -13,7 +14,7 @@ except ImportError:
     lazy_pinyin = None
     pypinyin_pinyin = None
 
-from AshareData.paths import META_DIR
+from AshareData.paths import META_DIR, DAILY_KLINE_TS_DIR
 
 code_with_exchanges = json.load(open(f"{META_DIR}/code_with_exchanges.json", "r"))
 stock_code_to_name_map = json.load(open(f"{META_DIR}/stock_code_to_name.json", "r", encoding="utf-8"))
@@ -249,7 +250,25 @@ def _stock_record_match_key(record: StockSearchRecord, query: str) -> tuple[int,
     return None
 
 
-def get_price_limit(code, isST, isNew):
+# ---- 涨跌停幅查表：stk_limit 官方表封装（tushare_limit_price.py 构建；miss 回退下方规则）----
+_LIMIT_GROUP = None
+
+
+def _limit_table():
+    """{code(sh.600000): (date:int64[] 升序, ratio:float32[])} —— 首调加载，逐码缓存"""
+    global _LIMIT_GROUP
+    if _LIMIT_GROUP is None:
+        import pandas as pd
+        _LIMIT_GROUP = {}
+        p = os.path.join(DAILY_KLINE_TS_DIR, '_aux', 'limit_price.parquet')
+        if os.path.exists(p):
+            d = pd.read_parquet(p).sort_values('date')
+            _LIMIT_GROUP = {c: (g['date'].to_numpy(), g['ratio'].to_numpy())
+                            for c, g in d.groupby('code', observed=True)}
+    return _LIMIT_GROUP
+
+
+def get_price_limit(code, isST, isNew, date=None):
     """
     获取A股股票的涨跌停限制幅度
 
@@ -257,12 +276,23 @@ def get_price_limit(code, isST, isNew):
         code: 股票代码（不带交易所前后缀），字符串
         isST: 是否为ST股票，布尔值
         isNew: 是否为新股（上市首日），布尔值
+        date: 交易日（YYYYMMDD 或 YYYY-MM-DD）；给定时优先查 stk_limit 官方表
+              （limit_price.parquet：含 ST 幅度切换/板块变更/新股档，官方口径），
+              表 miss 回退下方规则分支
 
     返回:
         涨跌停限制百分比（如0.10表示10%），如果新股上市首日无涨跌幅限制则返回0
     """
     # 确保code是字符串
     code = str(code).strip()
+    if date is not None and '.' in code:
+        hit = _limit_table().get(code.lower())
+        if hit is not None:
+            ds, rs = hit
+            d = int(str(date).replace('-', ''))
+            i = int(ds.searchsorted(d))
+            if i < len(ds) and ds[i] == d:
+                return float(rs[i])
     if '.' in code:
         code = code.split('.')[1]
 

@@ -92,7 +92,8 @@ def build_daily_kline_feature(code, data, latest_date=None):
     window['code_idx'] = get_code_idx([code])[0]
     window['isNew'] = isNew(window['trade_date_idx'].values.tolist())
     window['price_limit'] = get_code_price_limit(
-        [code] * len(window), window['isST'].values.astype(int).tolist(), window['isNew'].tolist()
+        [code] * len(window), window['isST'].values.astype(int).tolist(), window['isNew'].tolist(),
+        window['date'].tolist(),
     )
 
     # MA
@@ -126,6 +127,49 @@ def build_daily_kline_feature(code, data, latest_date=None):
     if latest_date is not None:
         return window.iloc[calc_start - win_start:]
     return window
+
+
+def _fill_suspended_m15(m15, daily_raw):
+    """停牌日补合成 m15 bar：OHLC = 停牌价、量额 = 0（2026-11-05 恢复老口径）。
+
+    老 pipeline（RegimeFramework feature_pipeline）对停牌日就是这么做的：停牌日应被
+    视为「完整的 m15 一天」，而不是让整窗变成 NaN（NaN 会让窗口质量门把该票从随后
+    61 个交易日的样本里整段剔除）。
+
+    价格口径：日线是 qfq（复权后），m15 是原始价 —— 直接搬日线 OHLC 会在有分红除权
+    的历史段注入一次比例跳变。故停牌价取**m15 原始价空间**里该日之前的最后一根
+    close（停牌日价格本来就是冻结的，二者等价）。
+    """
+    if daily_raw is None or daily_raw.empty or m15.empty:
+        return m15
+    vol = pd.to_numeric(daily_raw['volume'], errors='coerce')
+    susp = daily_raw['date'].astype(str)[(vol.isna() | (vol <= 0)).to_numpy()]
+    have = set(m15['date'].astype(str))
+    first = str(m15['date'].astype(str).iloc[0])
+    susp = [d for d in susp.tolist() if d > first and d not in have]
+    if not susp:
+        return m15
+    px = m15[['date', 'close']].copy()
+    px['date'] = px['date'].astype(str)
+    px = px.sort_values('date').groupby('date')['close'].last()
+    hist = px.to_dict()
+    susp = set(susp)
+    times = [945, 1000, 1015, 1030, 1045, 1100, 1115, 1130,
+             1315, 1330, 1345, 1400, 1415, 1430, 1445, 1500]
+    rows, cur = [], None
+    for d in sorted(set(hist) | susp):          # 按日推进，停牌日沿用前一日收盘价
+        if d in hist:
+            cur = hist[d]
+            continue
+        if cur is None:
+            continue
+        rows += [{'date': d, 'time': t, 'code': m15['code'].iloc[0],
+                  'open': cur, 'high': cur, 'low': cur, 'close': cur,
+                  'volume': 0.0, 'amount': 0.0} for t in times]
+    if not rows:
+        return m15
+    return (pd.concat([m15, pd.DataFrame(rows)], ignore_index=True)
+            .sort_values(['date', 'time'], kind='stable').reset_index(drop=True))
 
 
 def build_m15_kline_feature(code, data, latest_date=None):
@@ -204,6 +248,7 @@ def build_merged_feature(code, rebuild=False):
 
     m15 = read_kline('m15', code)
     if not m15.empty:
+        m15 = _fill_suspended_m15(m15, daily_raw)      # 停牌日补平盘 bar（老口径）
         m15 = build_m15_kline_feature(code, m15, latest_date=pq_max_date)
         m15_value_cols = [c for c in m15.columns if c not in ('date', 'time', 'code')]
         pivoted = m15.pivot_table(index='date', columns='time', values=m15_value_cols, aggfunc='last')

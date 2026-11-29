@@ -12,12 +12,12 @@ import pandas as pd
 from AshareData.datautils.dataloaders.feature_build.model_ready import LOADER_NPY_DIR
 
 
-def table_dir(name: str) -> str:
-    return os.path.join(LOADER_NPY_DIR, name)
+def table_dir(name: str, root: str = None) -> str:
+    return os.path.join(root or LOADER_NPY_DIR, name)
 
 
-def read_meta(name: str) -> dict:
-    p = os.path.join(table_dir(name), "meta.json")
+def read_meta(name: str, root: str = None) -> dict:
+    p = os.path.join(table_dir(name, root), "meta.json")
     return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
 
 
@@ -59,22 +59,22 @@ def save_key_table(name: str, df: pd.DataFrame, cols, default: float,
     return int(len(keys))
 
 
-def load_key_table(name: str):
+def load_key_table(name: str, root: str = None):
     """mmap 只读打开键表 → (keys int64 升序, vals float32)。"""
-    d = table_dir(name)
+    d = table_dir(name, root)
     return (np.load(os.path.join(d, "keys.npy"), mmap_mode="r"),
             np.load(os.path.join(d, "vals.npy"), mmap_mode="r"))
 
 
-def read_key_table_df(name: str) -> pd.DataFrame | None:
+def read_key_table_df(name: str, root: str = None) -> pd.DataFrame | None:
     """键表 → DataFrame（构建器增量状态用；无表返回 None）。"""
-    d = table_dir(name)
+    d = table_dir(name, root)
     kp = os.path.join(d, "keys.npy")
     if not os.path.exists(kp):
         return None
     keys = np.load(kp, mmap_mode="r")
     vals = np.load(os.path.join(d, "vals.npy"), mmap_mode="r")
-    df = pd.DataFrame(vals, columns=read_meta(name).get("cols") or [])
+    df = pd.DataFrame(vals, columns=read_meta(name, root).get("cols") or [])
     df['trade_date_idx'] = (keys // 100000).astype(np.int64)
     df['code_idx'] = (keys % 100000).astype(np.int64)
     return df

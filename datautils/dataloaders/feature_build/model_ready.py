@@ -94,24 +94,24 @@ def part_path(code: str, k: int) -> str:
     return os.path.join(KLINE_NPY_DIR, str(code), f"part_{k:05d}.npy")
 
 
-def part_glob(code: str) -> str:
-    return os.path.join(KLINE_NPY_DIR, str(code), "part_*.npy")
+def part_glob(code: str, kline_dir: str = None) -> str:
+    return os.path.join(kline_dir or KLINE_NPY_DIR, str(code), "part_*.npy")
 
 
-def code_dir(code: str) -> str:
-    return os.path.join(KLINE_NPY_DIR, str(code))
+def code_dir(code: str, kline_dir: str = None) -> str:
+    return os.path.join(kline_dir or KLINE_NPY_DIR, str(code))
 
 
-_FULL_COLS_CACHE = None
+_FULL_COLS_CACHE = {}
 
 
-def full_cols() -> list:
-    """columns.json 的全字段列序（进程内缓存）。"""
-    global _FULL_COLS_CACHE
-    if _FULL_COLS_CACHE is None:
-        with open(os.path.join(KLINE_NPY_DIR, "columns.json"), "r", encoding="utf-8") as f:
-            _FULL_COLS_CACHE = list(json.load(f)["cols"])
-    return _FULL_COLS_CACHE
+def full_cols(kline_dir: str = None) -> list:
+    """columns.json 的全字段列序（按目录进程内缓存）。"""
+    d = kline_dir or KLINE_NPY_DIR
+    if d not in _FULL_COLS_CACHE:
+        with open(os.path.join(d, "columns.json"), "r", encoding="utf-8") as f:
+            _FULL_COLS_CACHE[d] = list(json.load(f)["cols"])
+    return _FULL_COLS_CACHE[d]
 
 
 def save_manifest(cols: list) -> None:

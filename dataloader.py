@@ -40,6 +40,7 @@ from AshareData.datautils.dataloaders.feature_build.model_ready import (
     M15_tech_COLUMNS,
     MODEL_READY_COLS,
     KLINE_NPY_DIR,
+    LOADER_NPY_DIR,
     part_glob,
     full_cols,
     UPDOWN_SUB_COLUMNS,
@@ -47,6 +48,10 @@ from AshareData.datautils.dataloaders.feature_build.model_ready import (
     LONGHU_SUB_COLUMNS,
     EVENT_SUB_COLUMNS,
     TRAIT_SUB_COLUMNS,
+)
+from AshareData.datautils.dataloaders.feature_build.c1430_features import (
+    C1430_PREFIX,
+    KLINE_DIFF_COLS,
 )
 from AshareData.datautils.dataloaders.feature_build.loader_tables import (
     load_key_table,
@@ -143,12 +148,13 @@ class _PagedCodeArray:
         return base[j] if isinstance(rows, (int, np.integer)) else base[:, j]
 
 
-def _load_paged_code(code: str, model_cols: List[str]) -> Optional[_PagedCodeArray]:
+def _load_paged_code(code: str, model_cols: List[str],
+                     kline_dir: Optional[str] = None) -> Optional[_PagedCodeArray]:
     """打开某票全部分页（mmap），按 manifest 列名映射为模型列视图。"""
-    parts = sorted(glob.glob(part_glob(code)))
+    parts = sorted(glob.glob(part_glob(code, kline_dir)))
     if not parts:
         return None
-    full = full_cols()
+    full = full_cols(kline_dir)
     col_idx = [full.index(c) for c in model_cols if c in full]
     pages = [np.load(p, mmap_mode="r", allow_pickle=False) for p in parts]
     return _PagedCodeArray(pages, col_idx)
@@ -164,6 +170,11 @@ class KlineDataConfig:
     data_dir: str = BASE_FEATURE_DIR
     need_cols: Optional[List[str]] = None
     read_chunk_size: Optional[int] = 256
+    # 存储根（默认 LOADER_NPY_DIR）：loader_npy_c1430 自包含目录（kline/ +
+    # kline_1430/ + updown_c1430/market_c1430 + 拷贝副表）由此切换。
+    loader_root: Optional[str] = None
+    # 14:30 覆盖层：True 时 __getitem__ 额外发 c1430_<列> 覆盖列（需根下有 kline_1430）。
+    use_c1430: bool = False
 
 
 class _KlineDataStorage:
@@ -194,17 +205,23 @@ class _KlineDataStorage:
         with open(f'{self.config.data_dir}/meta.json', "r", encoding="utf-8") as f:
             self.data_meta = json.load(f)
 
+        # 存储根：默认老目录；loader_root=loader_npy_c1430 时切自包含新目录。
+        self.loader_root = self.config.loader_root or LOADER_NPY_DIR
+        self.kline_dir = os.path.join(self.loader_root, "kline")
+        self._c1430_on = bool(self.config.use_c1430)
+        self.c1430_dir = os.path.join(self.loader_root, "kline_1430")
+        self.code_arrays: Dict[str, np.ndarray] = {}        # code → (n, n_cols) float32
+        self.code_columns: List[str] = []                    # 列名顺序
+        self.code_arrays_1430: Dict[str, np.ndarray] = {}    # code → (n, n_diff) 1430 变体
+
         files = sorted(
-            d for d in os.listdir(KLINE_NPY_DIR)
-            if os.path.isdir(os.path.join(KLINE_NPY_DIR, d))
+            d for d in os.listdir(self.kline_dir)
+            if os.path.isdir(os.path.join(self.kline_dir, d))
         )
         if self.special_codes:
             files = [d for d in files if d in self.special_codes]
         if self.config.max_codes is not None:
             files = files[: self.config.max_codes]
-
-        self.code_arrays: Dict[str, np.ndarray] = {}       # code → (n, n_cols) float32
-        self.code_columns: List[str] = []                   # 列名顺序
 
         logger.info(
             "start building kline storage: codes=%s seq_len=%s begin_date=%s end_date=%s special_codes=%s data_dir=%s",
@@ -219,12 +236,17 @@ class _KlineDataStorage:
         need_cols = self.config.need_cols or MODEL_READY_COLS
 
         # manifest（构建侧维护的全字段列序）→ 模型列按名映射；缺列剔除同旧语义
-        _full_cols = full_cols()
+        _full_cols = full_cols(self.kline_dir)
         missing = [c for c in need_cols if c not in _full_cols]
         if missing:
             logger.warning("need_cols 中以下列不在 npy manifest 中，已忽略: %s", missing)
         need_cols = [c for c in need_cols if c in _full_cols]
         self._effective_need_cols = need_cols
+        # 1430 覆盖列 = KLINE_DIFF_COLS ∩ need_cols（kline_1430 页同列序同日期）
+        self._c1430_cols = [c for c in KLINE_DIFF_COLS if c in need_cols] if self._c1430_on else []
+        if self._c1430_on and not os.path.isdir(self.c1430_dir):
+            raise FileNotFoundError(
+                f"use_c1430 需要 kline_1430 目录: {self.c1430_dir}")
 
         if not files:
             logger.info("storage built: codes=0 skipped(short=0)")
@@ -243,19 +265,32 @@ class _KlineDataStorage:
 
         skipped_short = 0
         for code in files:
-            arr = _load_paged_code(code, need_cols)
+            arr = _load_paged_code(code, need_cols, self.kline_dir)
             if arr is None:
                 skipped_short += 1
                 continue
+            arr1430 = (_load_paged_code(code, self._c1430_cols, self.c1430_dir)
+                       if self._c1430_on else None)
+            if self._c1430_on:
+                if arr1430 is None or arr1430.shape[0] != arr.shape[0]:
+                    raise RuntimeError(
+                        f"kline_1430 与 kline 不对齐: {code} "
+                        f"{None if arr1430 is None else arr1430.shape[0]} vs {arr.shape[0]}")
+                assert arr1430.shape[1] == len(self._c1430_cols), code
             if self.begin_date is None and self.end_date is None:
-                view = arr
+                view, view1430 = arr, arr1430
             else:
                 tdi = arr[:, date_col].astype(np.int64)
-                view = arr[int(np.searchsorted(tdi, lo, "left")) : int(np.searchsorted(tdi, hi, "right"))]
+                lo_i = int(np.searchsorted(tdi, lo, "left"))
+                hi_i = int(np.searchsorted(tdi, hi, "right"))
+                view = arr[lo_i:hi_i]
+                view1430 = arr1430[lo_i:hi_i] if arr1430 is not None else None
             if view.shape[0] < self.feature_len + 1:
                 skipped_short += 1
                 continue
             self.code_arrays[code] = view
+            if view1430 is not None:
+                self.code_arrays_1430[code] = view1430
 
         logger.info(
             "storage built: codes=%s skipped(short=%s)",
@@ -270,15 +305,29 @@ class _KlineDataStorage:
         key = tdi * 100000 + code_idx（market 无 code 轴：key = tdi）；lookup 用
         searchsorted 定位，未命中返回各表默认值（0 / traits 0.5）。
         """
-        self._updown_keys, self._updown_values = load_key_table("updown")
-        _market_keys, self._market_values = load_key_table("market")
+        _root = self.loader_root
+        self._updown_keys, self._updown_values = load_key_table("updown", _root)
+        _market_keys, self._market_values = load_key_table("market", _root)
         # market 无 code 轴：旧链 key 为裸 trade_date_idx（键表统一存 tdi*100000+code）
         self._market_tdis = _market_keys // 100000
-        self._rank_keys, _rank_vals = load_key_table("pct_rank")
+        self._rank_keys, _rank_vals = load_key_table("pct_rank", _root)
         self._rank_values = _rank_vals[:, 0]
-        self._longhu_keys, self._longhu_values = load_key_table("longhu")
-        self._event_keys, event_vals = load_key_table("event")
-        self._trait_keys, self._trait_values = load_key_table("traits")
+        self._longhu_keys, self._longhu_values = load_key_table("longhu", _root)
+        self._event_keys, event_vals = load_key_table("event", _root)
+        self._trait_keys, self._trait_values = load_key_table("traits", _root)
+        # 1430 覆盖层副表（use_c1430 才建）：schema 同 updown/market 主表，
+        # 无记录（非涨跌停日 / 缺日）→ 0，与主表默认值同语义。
+        if self._c1430_on:
+            self._updown14_keys, up14 = load_key_table("updown_c1430", _root)
+            _m14_keys, m14 = load_key_table("market_c1430", _root)
+            self._market14_tdis = _m14_keys // 100000
+            self._updown14_cols = [c for c in UPDOWN_SUB_COLUMNS
+                                   if c not in ('trade_date_idx', 'code_idx')]
+            self._market14_cols = [c for c in MARKET_SUB_COLUMNS if c != 'trade_date_idx']
+            self._updown14_values = up14[:, :len(self._updown14_cols)]
+            self._market14_values = m14[:, :len(self._market14_cols)]
+            self._updown14_zeros = np.zeros(len(self._updown14_cols), dtype=np.float32)
+            self._market14_zeros = np.zeros(len(self._market14_cols), dtype=np.float32)
 
         _updown_cols = [c for c in UPDOWN_SUB_COLUMNS if c not in ('trade_date_idx', 'code_idx')]
         _market_cols = [c for c in MARKET_SUB_COLUMNS if c != 'trade_date_idx']
@@ -377,6 +426,30 @@ class _KlineDataStorage:
         if hit.any():
             out[hit] = self._market_values[indices[hit]]
         return out, self._market_sub_cols
+
+    def lookup_updown_c1430(self, tdis: np.ndarray,
+                            code_idx: int) -> Tuple[np.ndarray, List[str]]:
+        """updown_c1430（14:30 伪涨停）：与 lookup_updown 同形，无记录=0。"""
+        keys = tdis * 100000 + code_idx
+        indices = np.searchsorted(self._updown14_keys, keys)
+        valid = indices < len(self._updown14_keys)
+        hit = np.zeros(len(tdis), dtype=bool)
+        hit[valid] = self._updown14_keys[indices[valid]] == keys[valid]
+        out = np.tile(self._updown14_zeros, (len(tdis), 1))
+        if hit.any():
+            out[hit] = self._updown14_values[indices[hit]]
+        return out, self._updown14_cols
+
+    def lookup_market_c1430(self, tdis: np.ndarray) -> Tuple[np.ndarray, List[str]]:
+        """market_c1430（14:30 截面聚合）：与 lookup_market 同形，无记录=0。"""
+        indices = np.searchsorted(self._market14_tdis, tdis)
+        valid = indices < len(self._market14_tdis)
+        hit = np.zeros(len(tdis), dtype=bool)
+        hit[valid] = self._market14_tdis[indices[valid]] == tdis[valid]
+        out = np.tile(self._market14_zeros, (len(tdis), 1))
+        if hit.any():
+            out[hit] = self._market14_values[indices[hit]]
+        return out, self._market14_cols
 
     def _normalize_date_to_int(self, value: Optional[str]) -> Optional[int]:
         if value is None:
@@ -628,6 +701,24 @@ class _KlineDataset(Dataset):
         market_arr, market_cols = self.storage.lookup_market(window_tdis)
         all_arrays.append(market_arr)
         all_cols.extend(market_cols)
+
+        # 14:30 覆盖层（use_c1430）：c1430_<列> 与原列同形 (total_len,)，与原列同序对齐；
+        # 消费侧（data_transform）只在决策行取覆盖值，历史位仍读原列。
+        if self.storage._c1430_on:
+            c1430 = self.storage.code_arrays_1430[self._codes[si]]
+            if end >= c1430.shape[0]:      # fake-tail：同主窗拼法（虚拟目标行=末行副本）
+                c_window = np.concatenate(
+                    [c1430[end - self.total_len + 1 : end], c1430[end - 1][None, :]], axis=0)
+            else:
+                c_window = c1430[end - self.total_len + 1 : end + 1]
+            all_arrays.append(c_window)
+            all_cols.extend(C1430_PREFIX + c for c in self.storage._c1430_cols)
+            up14, up14_cols = self.storage.lookup_updown_c1430(window_tdis, window_cidx)
+            all_arrays.append(up14)
+            all_cols.extend(C1430_PREFIX + c for c in up14_cols)
+            mk14, mk14_cols = self.storage.lookup_market_c1430(window_tdis)
+            all_arrays.append(mk14)
+            all_cols.extend(C1430_PREFIX + c for c in mk14_cols)
 
         # 横截面涨幅分位排名（可选特征，默认关闭）
         if self.use_pct_rank:
