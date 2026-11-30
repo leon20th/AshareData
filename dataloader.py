@@ -534,6 +534,7 @@ class _KlineDataset(Dataset):
         use_event: bool = False,
         use_traits: bool = False,
         fake_target_tail: bool = False,
+        future_span: Optional[int] = None,
     ) -> None:
         self.storage = storage
         self.use_pct_rank = use_pct_rank
@@ -543,7 +544,11 @@ class _KlineDataset(Dataset):
         self._fake_tail = bool(fake_target_tail)
         self.feature_len = feature_len
         self.target_horizon = target_horizon
-        self.total_len = self.feature_len + self.target_horizon
+        # future_span：行携带的未来日数（2026-12-01 解耦）——标签仍取
+        # [feature_len, feature_len+target_horizon)，多出的未来行只供 RL 走查用。
+        # None/0 ⇒ 沿用 target_horizon（旧行为逐位不变）。
+        self.future_span = int(future_span) if future_span else int(target_horizon)
+        self.total_len = self.feature_len + self.future_span
         self.seed = seed
         self.current_epoch = 0
         self.order_start = 0
@@ -948,6 +953,7 @@ def build_train_and_val_dataloaders(
     val_sort_by_date: Optional[bool] = None,
     val_group_by_date: Optional[bool] = None,
     fake_target_tail: bool = False,
+    future_span: Optional[int] = None,
     storage_only: bool = False,
 ) -> Tuple[Any, Optional[DataLoader]]:
     """构建训练/验证 DataLoader —— 数据唯一出口。
@@ -1007,6 +1013,7 @@ def build_train_and_val_dataloaders(
         sample_ratio=train_sample_ratio, target_begin=begin_date, target_end=split_date,
         need_m15=need_m15, use_pct_rank=use_pct_rank, use_longhu=use_longhu,
         use_event=use_event, use_traits=use_traits,
+        future_span=future_span,
     )
     val_ds = _KlineDataset(
         storage, target_horizon=target_horizon, feature_len=feature_len,
@@ -1014,6 +1021,7 @@ def build_train_and_val_dataloaders(
         need_m15=need_m15, use_pct_rank=use_pct_rank, use_longhu=use_longhu,
         use_event=use_event, use_traits=use_traits,
         fake_target_tail=fake_target_tail,
+        future_span=future_span,
     )
 
     logger.info("[train] samples=%d, [val] samples=%d", len(train_ds), len(val_ds))
