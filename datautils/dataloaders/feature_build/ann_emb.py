@@ -1,8 +1,10 @@
 """巨潮公告标题嵌入 → 格子级 768 维表（index + npy），模型原样读。
 
-产物（`built_data/`，给模型/下游用的只有这两个文件）
+产物（`built_data/`，给模型/下游用的只有这三个文件，同批原子生成）
   ann_index.npy      (n,) int64，升序格子键 = trade_date_idx * 100000 + code_idx
   ann_emb.f16.npy    (n, 768) fp16，格子内「归零」标题嵌入的均值，**按列除以 std**
+  ann_emb_raw.f16.npy (n, 768) fp16，同上均值**不除 std**（ann_rawln=1 模型/c1430 口径）
+                     —— 2026-12-02 起挂进主流程同批生成（此前独立跑曾落后主表 2,955 行）
 
 不做的事（重要）：**不做 PCA / 不降维 / 不并进 event_feat / 不加 loader 列组**。
 768 维原样交给模型，后续投影、池化、门控都在模型内部做
@@ -49,9 +51,10 @@ TZ = timezone(timedelta(hours=8))
 
 STOCK_DIR = f'{SCRAP_DATA_DIR}/cninfo/stock'
 
-# ---- 产物（模型读这两个）----
+# ---- 产物（模型读这三个，index/emb/raw 同批原子生成）----
 ANN_INDEX = f'{ANN_DIR}/ann_index.npy'
 ANN_EMB = f'{ANN_DIR}/ann_emb.f16.npy'
+ANN_EMB_RAW = f'{ANN_DIR}/ann_emb_raw.f16.npy'   # raw=均值不除 std（ann_rawln=1/c1430 口径）
 
 # ---- 增量缓存（构建用）----
 TITLE_INDEX = f'{ANN_DIR}/ann_title_index.txt'
@@ -170,10 +173,12 @@ def build_title_emb(titles: np.ndarray, batch: int = 512) -> dict:
 # 3) 格子均值 + 按列标准化 → ann_index.npy + ann_emb.f16.npy
 # --------------------------------------------------------------------------- #
 def build_cell_table(t2i: dict, keys: np.ndarray, titles: np.ndarray,
-                     dst_index: str = ANN_INDEX, dst_emb: str = ANN_EMB) -> int:
+                     dst_index: str = ANN_INDEX, dst_emb: str = ANN_EMB,
+                     dst_raw_emb: str = "") -> int:
     """格子均值 + 按列除以 std，写出 (index, npy) 两个文件。返回格子数。
 
     dst_* 可覆盖：`--limit-files` 冒烟会写到 `.smoke.npy`，**绝不覆盖正式表**。
+    dst_emb="" ⇒ 只写 raw 变体（dst_raw_emb，均值不除 std），不动 std 表。
     """
     tmp_emb = f'{dst_emb}.tmp.npy'
     mean_tmp = f'{dst_emb}.mean.tmp.npy'
@@ -210,26 +215,36 @@ def build_cell_table(t2i: dict, keys: np.ndarray, titles: np.ndarray,
     W.flush()
     del E, trow, per_cell, starts
 
-    mu = colsum / n_cell                      # 仅用于算 std（输出不做中心化）
-    sd = np.sqrt(np.maximum(colsq / n_cell - mu ** 2, 0.0))
-    sd[sd < 1e-6] = 1.0
-    log(f'按列 std：中位 {np.median(sd):.4f} 范围 [{sd.min():.4f}, {sd.max():.4f}]'
-        f'（输出 = 均值 / std，不中心化 ⇒ 与实验线逐位一致）')
+    if dst_emb:
+        mu = colsum / n_cell                  # 仅用于算 std（输出不做中心化）
+        sd = np.sqrt(np.maximum(colsq / n_cell - mu ** 2, 0.0))
+        sd[sd < 1e-6] = 1.0
+        log(f'按列 std：中位 {np.median(sd):.4f} 范围 [{sd.min():.4f}, {sd.max():.4f}]'
+            f'（输出 = 均值 / std，不中心化 ⇒ 与实验线逐位一致）')
 
-    Wr = np.load(mean_tmp, mmap_mode='r')
-    out = np.lib.format.open_memmap(tmp_emb, mode='w+', dtype=np.float16,
-                                    shape=(n_cell, DIM))
-    for a in range(0, n_cell, CHUNK):
-        b = min(a + CHUNK, n_cell)
-        out[a:b] = (Wr[a:b].astype(np.float32) / sd).astype(np.float16)
-    out.flush()
-    del out, Wr, W
-    os.replace(tmp_emb, dst_emb)                    # 原子替换
-    np.save(dst_index + '.tmp.npy', uk)             # 键升序（searchsorted 前提）
-    os.replace(dst_index + '.tmp.npy', dst_index)
-    os.remove(mean_tmp)
-    log(f'写出 {dst_index}（{len(uk):,d} 键）+ {dst_emb}'
-        f'（{os.path.getsize(dst_emb) / 1e9:.2f}GB，{time.time() - t0:.0f}s）')
+        Wr = np.load(mean_tmp, mmap_mode='r')
+        out = np.lib.format.open_memmap(tmp_emb, mode='w+', dtype=np.float16,
+                                        shape=(n_cell, DIM))
+        for a in range(0, n_cell, CHUNK):
+            b = min(a + CHUNK, n_cell)
+            out[a:b] = (Wr[a:b].astype(np.float32) / sd).astype(np.float16)
+        out.flush()
+        del out, Wr, W
+        os.replace(tmp_emb, dst_emb)                    # 原子替换
+        np.save(dst_index + '.tmp.npy', uk)             # 键升序（searchsorted 前提）
+        os.replace(dst_index + '.tmp.npy', dst_index)
+    else:
+        del W
+        assert os.path.exists(dst_index), 'raw-only 构建需先有正式 index（两者共享键）'
+    if dst_raw_emb:
+        os.replace(mean_tmp, dst_raw_emb)               # raw 变体：均值不除 std
+        log(f'raw 变体写出 {dst_raw_emb}（{os.path.getsize(dst_raw_emb) / 1e9:.2f}GB，'
+            f'与 {dst_index} 共用键）')
+    else:
+        os.remove(mean_tmp)
+    if dst_emb:
+        log(f'写出 {dst_index}（{len(uk):,d} 键）+ {dst_emb}'
+            f'（{os.path.getsize(dst_emb) / 1e9:.2f}GB，{time.time() - t0:.0f}s）')
     return n_cell
 
 
@@ -250,16 +265,46 @@ def update(limit_files: int = 0, force: bool = False) -> int:
         # 冒烟：产物写 .smoke 后缀，绝不覆盖正式表
         build_cell_table(t2i, keys, titles,
                          dst_index=ANN_INDEX.replace('.npy', '.smoke.npy'),
-                         dst_emb=ANN_EMB.replace('.npy', '.smoke.npy'))
+                         dst_emb=ANN_EMB.replace('.npy', '.smoke.npy'),
+                         dst_raw_emb=ANN_EMB_RAW.replace('.npy', '.smoke.npy'))
         return n_new
     stale = ((not os.path.exists(ANN_EMB))
-             or os.path.getmtime(ANN_EMB) < os.path.getmtime(TITLE_MAT))
+             or os.path.getmtime(ANN_EMB) < os.path.getmtime(TITLE_MAT)
+             # raw 是同批派生产物：缺失/落后于 std 表 ⇒ 整体重建（防再漂，2026-12-02）
+             or (not os.path.exists(ANN_EMB_RAW))
+             or os.path.getmtime(ANN_EMB_RAW) < os.path.getmtime(ANN_EMB))
     if force or n_new or stale:
-        build_cell_table(t2i, keys, titles)
+        build_cell_table(t2i, keys, titles, dst_raw_emb=ANN_EMB_RAW)
     else:
         log(f'无新增标题（缓存 {n0:,d} 条）且产物不旧于缓存 ⇒ 跳过重建'
             f'；改了口径/要重算请加 --force')
     return n_new
+
+
+def build_raw_only(dst_raw: str) -> int:
+    """只写 raw 变体（均值不除 std）到 dst_raw，不动 std 表/index。
+
+    标题编码走增量缓存（只编码新标题）；raw 变体与正式表共享同一 ann_index.npy。
+    键集合必须与现有 index 完全一致：扫描结果按 index 最大键截断（丢弃 10-27 后
+    的新公告），行数不齐（发现历史回填）则报错——绝不写出会错位的表。
+    """
+    if not os.path.exists(ANN_INDEX):
+        raise SystemExit(f'raw-only 需要正式 index 先存在：{ANN_INDEX}')
+    idx = np.load(ANN_INDEX)
+    keys, titles = scan_zero_anchors(0)
+    if not len(keys):
+        log('无归零条目')
+        return 0
+    keep = keys <= int(idx[-1])
+    if not keep.all():
+        log(f'按 index 最大键 {int(idx[-1])} 截断：丢弃 {(~keep).sum():,d} 条新公告')
+        keys, titles = keys[keep], titles[keep]
+    t2i = build_title_emb(titles)
+    n = build_cell_table(t2i, keys, titles, dst_emb="", dst_raw_emb=dst_raw)
+    if n != len(idx):
+        raise SystemExit(f'格子数不齐：raw {n:,d} vs index {len(idx):,d}'
+                         f'（历史回填？需要全量重建 std+raw+index，不能只补 raw）')
+    return n
 
 
 if __name__ == '__main__':
@@ -269,5 +314,10 @@ if __name__ == '__main__':
     ap.add_argument('--limit-files', type=int, default=0,
                     help='只扫前 N 个公告 JSON（冒烟；产物写 .smoke.npy，不动正式表）')
     ap.add_argument('--force', action='store_true', help='无视新鲜度判断，强制重建格子表')
+    ap.add_argument('--raw-only', type=str, default='',
+                    help='只写 raw 变体（均值不除 std）到该路径；不动 std 表')
     a = ap.parse_args()
-    update(limit_files=a.limit_files, force=a.force)
+    if a.raw_only:
+        build_raw_only(a.raw_only)
+    else:
+        update(limit_files=a.limit_files, force=a.force)

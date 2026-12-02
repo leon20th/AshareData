@@ -182,7 +182,16 @@ if __name__ == '__main__':
         kpl_reason_emb_update()
     except Exception as exc:
         print(f'[kpl] 原因嵌入更新跳过: {exc}')
-    # 巨潮公告标题嵌入 → 格子级 768 维表（ann_index.npy + ann_emb.f16.npy）：
+    # 热门图题材波状态链（first_date→通道表→事件表→4×4 因果状态→波表）：
+    # 题材池 tab「今天有波」的每日口径依赖；全量重算、因果构造、历史行逐位不变。
+    try:
+        from AshareData.datautils.dataloaders.feature_build.theme_wave_build import (
+            update as theme_wave_state_update)
+        theme_wave_state_update()
+    except Exception as exc:
+        print(f'[hotmap] 题材波状态链更新失败: {exc}')
+    # 巨潮公告标题嵌入 → 格子级 768 维表（ann_index.npy + ann_emb.f16.npy +
+    # ann_emb_raw.f16.npy，三件同批原子生成，2026-12-02）：
     # 增量（标题级嵌入缓存命中则不重编码）；失败不阻断
     try:
         from AshareData.datautils.dataloaders.feature_build.ann_emb import (
