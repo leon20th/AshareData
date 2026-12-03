@@ -55,7 +55,19 @@ def get_trade_date_idx(date):
         return -1
     return trade_date_dict[date]
 
-def get_target_trade_date(end_date=None):
+def is_c1430_window(now=None):
+    """14:30~15:00 盘中窗口（含 14:30，不含 15:00）且今天是交易日 ⇒ 可产今天 1430 特征。"""
+    now = now or datetime.now()
+    return (now.strftime('%Y%m%d') in set(get_trade_date_list())
+            and dt_time(14, 30) <= now.time() < dt_time(15, 0))
+
+
+def get_target_trade_date(end_date=None, c1430=False):
+    """目标交易日；c1430=True 时 14:30~15:00 盘中把今天计入（14:30 口径，2026-12-03）。
+
+    全部抓取器（日K/m15/榜单）统一走本函数定边界：盘中 14:30 后今天已有可用
+    1430 快照 ⇒ c1430 口径的增量更新以今天为目标日；缺省 False 维持旧行为（15:00 前不含今天）。
+    """
     trade_dates = sorted(get_trade_date_list())
     if not trade_dates:
         return None
@@ -64,7 +76,9 @@ def get_target_trade_date(end_date=None):
     today_str = now.strftime('%Y%m%d')
     bound = (end_date or now.strftime('%Y-%m-%d')).replace('-', '')
 
-    if bound == today_str and today_str in trade_dates and now.time() < dt_time(15, 0):
+    intraday = (now.time() < dt_time(15, 0)
+                and not (c1430 and now.time() >= dt_time(14, 30)))
+    if bound == today_str and today_str in trade_dates and intraday:
         valid_dates = [d for d in trade_dates if d < today_str]
     else:
         valid_dates = [d for d in trade_dates if d <= bound]

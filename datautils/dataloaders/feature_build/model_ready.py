@@ -42,7 +42,9 @@ MODEL_READY_COLS = CORE_REQUIRED_COLUMNS + Daily_tech_COLUMNS + M15_tech_COLUMNS
 #   kline/   per-code 分页全字段（唯一行情存储）
 #   updown|market|pct_rank|longhu|event|traits/   排序键表 keys.npy + vals.npy + meta.json
 #   ann/     公告嵌入（直喂模型）
-LOADER_NPY_DIR = os.path.join(BUILT_DATA_DIR, "loader_npy")
+# 2026-12-03 转正：loader_npy_c1430 取代 loader_npy 成为唯一正式目录（全量新算
+#   含 price_limit 新口径 + kline_1430 覆盖层）；旧 loader_npy 退役只读。
+LOADER_NPY_DIR = os.path.join(BUILT_DATA_DIR, "loader_npy_c1430")
 
 # npy 缓存目录（SSD 寻址层）：kline 分页在统一目录内
 KLINE_NPY_DIR = os.path.join(LOADER_NPY_DIR, "kline")

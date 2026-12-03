@@ -238,8 +238,9 @@ def _bs_rows(code, fields, start, end, frequency='d', adjustflag='3', retries=3)
 class M15Updater:
     """共用 m15 更新器：新浪窗内补 / baostock 老段，缺口最小请求 + 源缺自动跳过。"""
 
-    def __init__(self, force=False, daily_ref='tushare'):
+    def __init__(self, force=False, daily_ref='tushare', c1430=False):
         self.force = force                  # 忽略"源不可得"跳过记录，强制重试
+        self.c1430 = bool(c1430)            # 盘中 1430 口径：目标日=今天（14:30 后），今天视作应覆盖成交日
         self.ts_dir = DAILY_KLINE_TS_DIR if daily_ref == 'tushare' else DAILY_KLINE_V2_DIR
         self.meta_f = os.path.join(self.ts_dir, '_aux', 'meta_tickers.parquet')
         self.unavail = self._load_unavail()
@@ -413,7 +414,7 @@ class M15Updater:
 
     def _target_date(self):
         if self._tgt is None:
-            t = get_target_trade_date()
+            t = get_target_trade_date(c1430=self.c1430)
             self._tgt = pd.to_datetime(t).strftime('%Y-%m-%d') if t else pd.Timestamp.now().strftime('%Y-%m-%d')
         return self._tgt
 
@@ -437,6 +438,9 @@ class M15Updater:
             return None
         dd = pd.read_csv(dp, usecols=['date', 'volume'], dtype={'date': str})
         expect = set(dd.loc[pd.to_numeric(dd['volume'], errors='coerce') > 0, 'date'])
+        if self.c1430:
+            # 盘中 1430：今天日K源未入库但已在成交 ⇒ 视作应覆盖日（bar 截至 1430）
+            expect.add(self._target_date())
         path = os.path.join(M15_DIR, f'{code}.csv')
         have = set(pd.read_csv(path, usecols=['date'], dtype={'date': str})['date']) if os.path.exists(path) else set()
         lo = self._start_of(code) or (min(have) if have else FLOOR)
@@ -546,10 +550,12 @@ def main():
     ap.add_argument('--daily-ref', default='tushare', choices=['tushare', 'mix'],
                     help='缺口参照日线库：tushare（daily_kline_ts，默认）/ mix（daily_kline_v2）')
     ap.add_argument('--force', action='store_true', help='忽略"源不可得"跳过记录，强制重试')
+    ap.add_argument('--c1430', action='store_true',
+                    help='盘中 1430 口径：目标日=今天（14:30~15:00），今天视作应覆盖成交日')
     a = ap.parse_args()
     try:
         codes = norm_codes(a.codes) if a.codes else None
-        M15Updater(force=a.force, daily_ref=a.daily_ref).update_m15(codes)
+        M15Updater(force=a.force, daily_ref=a.daily_ref, c1430=a.c1430).update_m15(codes)
     except Exception as e:
         logger.error(f'fatal: {type(e).__name__}: {e}')
         sys.exit(1)

@@ -253,8 +253,27 @@ def _ts_stock_basic(status):
 
 
 def _ts_daily(ts_codes, start, end):
-    """多代码一次调用（行数上限由调用方贪心分批保证）。"""
-    return _call(lambda: _pro().daily(ts_code=','.join(ts_codes), start_date=start, end_date=end), 'daily')
+    """多代码一次调用（行数上限由调用方贪心分批保证）。
+
+    2026-11-05 修复：tushare daily 对多代码请求开始静默返回空表（2 个代码也空，
+    单代码与按日全市场正常，疑似积分档降级）。回退路径=按交易日全市场调用
+    （单日一次 ~5500 行，7 天缺口仅 7 次请求），接口恢复多码后自动走回快路径。
+    """
+    df = _call(lambda: _pro().daily(ts_code=','.join(ts_codes), start_date=start, end_date=end), 'daily')
+    if (df is None or len(df) == 0) and len(ts_codes) > 1:
+        import datetime
+        parts = []
+        d = datetime.datetime.strptime(start, "%Y%m%d")
+        e = datetime.datetime.strptime(end, "%Y%m%d")
+        while d <= e:
+            day = d.strftime("%Y%m%d")
+            one = _call(lambda day=day: _pro().daily(trade_date=day), f'daily(全市场 {day})')
+            if one is not None and len(one):
+                parts.append(one)
+            d += datetime.timedelta(days=1)
+        if parts:
+            return pd.concat(parts, ignore_index=True)
+    return df
 
 
 def _ts_daily_basic(date):

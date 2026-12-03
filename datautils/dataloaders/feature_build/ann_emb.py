@@ -222,6 +222,15 @@ def build_cell_table(t2i: dict, keys: np.ndarray, titles: np.ndarray,
         log(f'按列 std：中位 {np.median(sd):.4f} 范围 [{sd.min():.4f}, {sd.max():.4f}]'
             f'（输出 = 均值 / std，不中心化 ⇒ 与实验线逐位一致）')
 
+        # 单源口径（2026-12-03）：std/mean 随 raw 落盘（f64，对齐本函数 f32/f64→f64→fp16
+        # 算式）；装载端 f64 除法可逐位复现烘培 z。z 表仍写出（派生件，迁移期兼容）。
+        _std_path = dst_index.replace('ann_index.npy', 'ann_std.npy')
+        _mean_path = dst_index.replace('ann_index.npy', 'ann_mean.npy')
+        np.save(_std_path + '.tmp.npy', sd.astype(np.float64))
+        os.replace(_std_path + '.tmp.npy', _std_path)
+        np.save(_mean_path + '.tmp.npy', mu.astype(np.float64))
+        os.replace(_mean_path + '.tmp.npy', _mean_path)
+
         Wr = np.load(mean_tmp, mmap_mode='r')
         out = np.lib.format.open_memmap(tmp_emb, mode='w+', dtype=np.float16,
                                         shape=(n_cell, DIM))

@@ -231,6 +231,20 @@ def build_merged_feature(code, rebuild=False):
     if daily_raw.empty:
         return old_df, bool(rebuild)
     force = bool(rebuild)
+    # 尾行修正（2026-12-03 盘中临时行）：存储尾行与源表同日行不一致（盘中 1430
+    # 临时行被真实日行替换 / 供应商修订）⇒ 丢尾行回锚一行、仅重算该行；
+    # 一致时零影响（逐位不变）。对比列与漂移检测同风格（float64 精确对比）。
+    if old_df is not None and len(old_df):
+        _tail_date = str(old_df['date'].iloc[-1])
+        _src = daily_raw[daily_raw['date'].astype(str) == _tail_date]
+        if len(_src):
+            _cols = [c for c in ('open', 'high', 'low', 'close', 'volume', 'amount')
+                     if c in old_df.columns and c in daily_raw.columns]
+            _a = old_df.iloc[-1][_cols].to_numpy(np.float64)
+            _b = _src.iloc[-1][_cols].to_numpy(np.float64)
+            if not np.allclose(_a, _b, rtol=0, atol=1e-6, equal_nan=True):
+                old_df = old_df.iloc[:-1]
+                pq_max_date = old_df['date'].max() if len(old_df) else None
     # 复权锚点漂移检测：当前 qfq 与锚点历史在重叠日期按常数比例缩放 ⇒ 全量重算。
     if old_df is not None and len(old_df):
         chk = daily_raw.merge(

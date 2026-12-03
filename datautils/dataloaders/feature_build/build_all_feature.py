@@ -32,8 +32,9 @@ from AshareData.datautils.dataloaders.feature_build.stock_traits import (
     build as build_stock_traits
 )
 from AshareData.datautils.dataloaders.feature_build.index_daily import (
-    build_index_daily
-)
+    build_index_daily)
+from AshareData.datautils.dataloaders.feature_build.update_c1430 import (
+    c1430_sync_code, finish_key_tables)
 
 FeatDIR = BASE_FEATURE_DIR
 os.makedirs(FeatDIR, exist_ok=True)
@@ -77,6 +78,7 @@ def process_feature(codes, rebuild=False):
         codes = [codes]
     latest_date, built, first_full_cols = '00000000', 0, None
     drift_n = 0
+    ud_rows, tdi_min = [], None
     for code in codes:
         if not os.path.exists(f'{KLINE_DIRS["daily"]}/{code}.csv'):
             continue
@@ -93,6 +95,12 @@ def process_feature(codes, rebuild=False):
                 df[col] = df[col].astype('float64')
         # 分页写 npy（封存页跳过、尾页重写、多余页删除；漂移票全页重写）
         fc = _write_pages(code, df, rebuild or force)
+        # c1430 行顺手同步（2026-12-03，方案 a）：kline_1430 尾页 + 键行（无新行
+        # 秒退），保持 kline/kline_1430 行数恒对齐（use_c1430 装载前提）。
+        _ud, _t0 = c1430_sync_code(code, df)
+        ud_rows.extend(_ud)
+        if _t0 >= 0:
+            tdi_min = _t0 if tdi_min is None else min(tdi_min, _t0)
         if force:
             drift_n += 1
         if first_full_cols is None:
@@ -106,6 +114,8 @@ def process_feature(codes, rebuild=False):
         latest_date=latest_date,
         full_cols=first_full_cols,
         drift=drift_n,
+        ud=ud_rows,
+        tdi_min=tdi_min,
     )
 
 
@@ -114,6 +124,7 @@ def build_base_feature(codes=None, workers=16, rebuild=False):
         codes = get_code_list()
     from concurrent.futures import ProcessPoolExecutor, as_completed
     latest_date, built, full_cols_built, drift_total = '00000000', 0, None, 0
+    ud_all, tdi_min = [], None
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(process_feature, c, rebuild): c for c in codes}
         for fut in tqdm.tqdm(as_completed(futs), total=len(futs), desc='build_all'):
@@ -124,7 +135,14 @@ def build_base_feature(codes=None, workers=16, rebuild=False):
             if full_cols_built is None and r['full_cols']:
                 full_cols_built = r['full_cols']
             drift_total += r['drift']
+            ud_all.extend(r.get('ud') or [])
+            if r.get('tdi_min') is not None:
+                tdi_min = r['tdi_min'] if tdi_min is None else min(tdi_min, r['tdi_min'])
     print(f'[build_all] 复权锚点漂移重算: {drift_total} 票')
+    # c1430 键表收尾（2026-12-03）：updown_c1430 按 key upsert + market_c1430
+    # 从 kline_1430 尾页重聚（幂等全覆盖）。
+    if tdi_min is not None:
+        print(f'[build_all] c1430 键表: {finish_key_tables(ud_all, tdi_min)}')
     # manifest：全字段列序（列集变化自动覆盖，dataloader 按名映射）
     if full_cols_built:
         try:

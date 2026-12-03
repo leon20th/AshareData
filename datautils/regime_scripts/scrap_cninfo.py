@@ -700,7 +700,6 @@ def main():
 
     st['newest'] = max((v.get('newest') or '' for v in st['stocks'].values()), default=None)
     done = len(codes) <= len(st['stocks'])
-    dump_json(STATE_F, st)
     meta['stop'] = True
     if meta['state'] == 'maxreq':
         pass
@@ -708,8 +707,16 @@ def main():
         pass                              # 中断：保持 interrupted，不得落回 done
     elif done and not (args.limit or args.since):
         meta['state'] = 'done'
+        # 按票是**完备**通道（每票覆盖 [lo, today]，lo ≤ covered_through），整轮无失败跑完
+        # ⇒ 等价于全市场已覆盖到今天，必须推进 covered_through。否则窗口里那些 >3,000 条的
+        # 峰值日（三季报 10-27~10-31 实测 3,179~5,469 条/天）会让按日模式**每轮**都整体回退
+        # → 永久退化成逐票（5,452 请求 ≈18 min/轮，而按日只要 ~350 请求 ≈1 min）。
+        # n_fail>0 说明有票没刷新，此时不动（完备性不允许打折）。
+        if n_fail == 0:
+            st['covered_through'] = date.today().isoformat()
     else:
         meta['state'] = 'partial'    # --limit/--since 冒烟跑不可冒充 done，否则看门狗会误退
+    dump_json(STATE_F, st)
     dump_json(HEART_F, {'state': meta['state'], 't': time.time(),
                         'stocks_done': len(st['stocks']), 'stocks_total': len(codes),
                         'paused_until': 0, 'req': _req_n[0], 'pid': os.getpid(),
