@@ -10,7 +10,8 @@
      指数用 `adjustflag='3'`（不复权），字段 `date,open,high,low,close`。
 
 增量纪律：本地表已覆盖的区间不重复请求，只补缺口；`--force` 才全量重建。
-两源重叠段逐日交叉校验并打印最大收盘差（>0.01 报警）。
+增量只拉富瑶（baostock 仅首建/--force 参与：回填富瑶窗之外 + 重叠段交叉校验；
+>0.01 报警）。
 
 列（float32，价格原值 O(1e3~1e4)，不做归一化——下游自行决定）：
     sh_close, sh_ret1, sz_close, sz_ret1, cyb_close, cyb_ret1
@@ -135,6 +136,11 @@ def build_index_daily(force_rebuild: bool = False) -> pd.DataFrame:
     `[水位-10天, 今天]` 这段（重叠 10 天用于校验，不重拉全史）。
     """
     existing = None if force_rebuild else read_key_table_df(TABLE)
+    if existing is not None:
+        # read_key_table_df 对无 code 轴表也解出 code_idx（恒 0）；合并后会让新行
+        # 的 code_idx=NaN ⇒ 被 save_key_table 的负索引守卫整批剔除（2026-12-05
+        # 实锤：增量新行 189/189 静默丢失）⇒ 读入即剔列。
+        existing = existing.drop(columns=['code_idx'], errors='ignore')
     today = _date.today()
     today_s = today.strftime('%Y%m%d')
 
@@ -159,11 +165,22 @@ def build_index_daily(force_rebuild: bool = False) -> pd.DataFrame:
     fy_lo = today - timedelta(days=1800)
 
     per, src = {}, {}
+    # baostock 只在首建/--force（last is None）参与（2026-12-05 用户裁定）：
+    # 增量路径 keep_b 恒为空（want_lo=水位-10d 在富瑶窗内 ⇒ b[b.index<want_lo] 无行）
+    # ⇒ 拉它只为交叉校验；而该校验因富瑶 +1 天平移残差（~0.005）贴着 0.01 阈值常
+    # 误报，且 baostock 有连接半开卡死前科（BS_TIMEOUT 由此而来）。增量=只拉富瑶。
+    need_bs = last is None
     for k in ('sh', 'sz', 'cyb'):
         f = _fuyao(FY_CODE[k], max(fy_lo, want_lo), today) \
-            if want_lo < today else pd.DataFrame(columns=['open', 'close'])
-        b = _baostock(BS_CODE[k], want_lo, today)
-        if len(f) and len(b):
+            if want_lo < today else pd.DataFrame(columns=['open', 'high', 'low', 'close'])
+        # 富瑶会返回超出请求窗口的行（实测 12 天窗口回 189 行）；按增量纪律
+        # 「历史行不可变、只补缺口」截断到请求窗口内。
+        if len(f):
+            f = f[f.index >= pd.Timestamp(max(fy_lo, want_lo))]
+        b = (_baostock(BS_CODE[k], want_lo, today) if need_bs else
+             pd.DataFrame(columns=['open', 'high', 'low', 'close'],
+                          index=pd.DatetimeIndex([])))
+        if need_bs and len(f) and len(b):
             both = f.index.intersection(b.index)
             if len(both):
                 err = (f.loc[both, 'close'] - b.loc[both, 'close']).abs().max()

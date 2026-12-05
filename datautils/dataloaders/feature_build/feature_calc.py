@@ -246,17 +246,23 @@ def build_merged_feature(code, rebuild=False):
                 old_df = old_df.iloc[:-1]
                 pq_max_date = old_df['date'].max() if len(old_df) else None
     # 复权锚点漂移检测：当前 qfq 与锚点历史在重叠日期按常数比例缩放 ⇒ 全量重算。
+    # 阈值 1e-5（相对）：远超 float32 噪声底线（~1e-7）、远小于任何真实分红因子
+    # （≥1e-3）；旧阈值 atol=1e-9 比浮点噪声还紧 ⇒ 纯噪声被误判漂移（2026-12-05
+    # sh.600710 实测 ratio=1±2.6e-8 仍触发全量重算）。
     if old_df is not None and len(old_df):
         chk = daily_raw.merge(
             old_df[["date", "close"]].rename(columns={"close": "close_old"}),
             on="date", how="inner")
-        if len(chk) and not np.allclose(
-                chk["close"].to_numpy(np.float64).astype(np.float32),
-                chk["close_old"].to_numpy(np.float64),
-                rtol=0, atol=1e-9, equal_nan=True):
-            print(f"[feature] {code} 复权锚点漂移 → 全量重算")
-            old_df, pq_max_date = None, None
-            force = True
+        if len(chk):
+            _c_new = chk["close"].to_numpy(np.float64).astype(np.float32)
+            _c_old = chk["close_old"].to_numpy(np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                _r = _c_new / _c_old
+            _drift = bool(np.nanmax(np.abs(_r - 1.0)) > 1e-5) if _r.size else False
+            if _drift:
+                print(f"[feature] {code} 复权锚点漂移 → 全量重算")
+                old_df, pq_max_date = None, None
+                force = True
 
     daily = build_daily_kline_feature(code, daily_raw, latest_date=pq_max_date)
 
