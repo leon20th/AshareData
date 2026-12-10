@@ -442,7 +442,13 @@ class M15Updater:
             # 盘中 1430：今天日K源未入库但已在成交 ⇒ 视作应覆盖日（bar 截至 1430）
             expect.add(self._target_date())
         path = os.path.join(M15_DIR, f'{code}.csv')
-        have = set(pd.read_csv(path, usecols=['date'], dtype={'date': str})['date']) if os.path.exists(path) else set()
+        if os.path.exists(path):
+            _hv = pd.read_csv(path, usecols=['date'], dtype={'date': str})['date'].value_counts()
+            # 部分日=缺口（bar<BARS_PER_DAY）：盘中链只写到 14:30/14:45 的尾巴，
+            # 盘后再更新时补最后一根 15:00 bar（_m15_upsert 按 (date,time) 追加、幂等）。
+            have = {d for d, c in _hv.items() if int(c) >= BARS_PER_DAY}
+        else:
+            have = set()
         lo = self._start_of(code) or (min(have) if have else FLOOR)
         i0 = bisect.bisect_left(cal, lo)
         i_end = bisect.bisect_left(cal, end_td)

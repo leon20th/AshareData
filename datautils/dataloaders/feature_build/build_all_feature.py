@@ -34,7 +34,7 @@ from AshareData.datautils.dataloaders.feature_build.stock_traits import (
 from AshareData.datautils.dataloaders.feature_build.index_daily import (
     build_index_daily)
 from AshareData.datautils.dataloaders.feature_build.update_c1430 import (
-    c1430_sync_code, finish_key_tables)
+    c1430_sync_code, finish_key_tables, lim_up_for)
 
 FeatDIR = BASE_FEATURE_DIR
 os.makedirs(FeatDIR, exist_ok=True)
@@ -53,7 +53,11 @@ def _write_pages(code, df, rebuild=False):
     os.makedirs(code_dir(code), exist_ok=True)
     for k in range(max(0, n_pages - 1)):
         target = part_path(code, k)
-        if rebuild or not os.path.exists(target):
+        # 封存页只在「存在且满页」时跳过：旧尾页变封存页时行数<PAGE_SIZE，
+        # 不补写会让新尾页从页界开始写、中间行永久丢失（2026-12-04 丢行事故）。
+        ok = (os.path.exists(target)
+              and np.load(target, mmap_mode='r').shape[0] == PAGE_SIZE)
+        if rebuild or not ok:
             tmp = f"{target}.tmp{os.getpid()}.npy"
             np.save(tmp, x[k * PAGE_SIZE:(k + 1) * PAGE_SIZE])
             os.replace(tmp, target)
@@ -72,8 +76,12 @@ def _write_pages(code, df, rebuild=False):
     return full_cols_now
 
 
-def process_feature(codes, rebuild=False):
-    """构建特征。codes 可以是单个 code 字符串或列表。"""
+def process_feature(codes, rebuild=False, lim_up=None):
+    """构建特征。codes 可以是单个 code 字符串或列表。
+
+    lim_up=该票 (lg, up_row) 源表切片（lim_up_for，仅单 code 模式）；
+    批量路径必传（父进程建一次分发，worker 不得各自 _lim_up()）。
+    """
     if isinstance(codes, str):
         codes = [codes]
     latest_date, built, first_full_cols = '00000000', 0, None
@@ -97,7 +105,8 @@ def process_feature(codes, rebuild=False):
         fc = _write_pages(code, df, rebuild or force)
         # c1430 行顺手同步（2026-12-03，方案 a）：kline_1430 尾页 + 键行（无新行
         # 秒退），保持 kline/kline_1430 行数恒对齐（use_c1430 装载前提）。
-        _ud, _t0 = c1430_sync_code(code, df)
+        # rebuild 透传：复权锚点漂移票 kline_1430 也须全页重写（同 kline 口径）。
+        _ud, _t0 = c1430_sync_code(code, df, lim_up, rebuild or force)
         ud_rows.extend(_ud)
         if _t0 >= 0:
             tdi_min = _t0 if tdi_min is None else min(tdi_min, _t0)
@@ -122,11 +131,18 @@ def process_feature(codes, rebuild=False):
 def build_base_feature(codes=None, workers=16, rebuild=False):
     if codes is None:
         codes = get_code_list()
+    import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
+    from AshareData.utils.exchanges_utils import stock_utils
     latest_date, built, full_cols_built, drift_total = '00000000', 0, None, 0
     ud_all, tdi_min = [], None
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(process_feature, c, rebuild): c for c in codes}
+    # 预热进程级全表缓存后 fork：worker 经 COW 共享同一份，避免 16× 复制
+    # （stock_utils._limit_table 单进程 +1.4G、_lim_up +0.9G，曾打爆 31G 整机）
+    stock_utils._limit_table()
+    with ProcessPoolExecutor(max_workers=workers,
+                             mp_context=mp.get_context('fork')) as pool:
+        # lim_up_for(c) 在父进程求值：源表切片随任务分发，worker 不各自缓存全市场表
+        futs = {pool.submit(process_feature, c, rebuild, lim_up_for(c)): c for c in codes}
         for fut in tqdm.tqdm(as_completed(futs), total=len(futs), desc='build_all'):
             r = fut.result()
             built += r['stock_count']
@@ -183,6 +199,14 @@ if __name__ == '__main__':
     build_stock_traits()                # 股性 traits 14 列（全量重建 ~10s；依赖 base_feature/updown/market）
     build_kpl_features(update=True)     # 开盘啦事件结构（依赖 scrap_kaipanla 产物）
     build_kpl_entities()                # KPL 题材实体化（实体/别名/成员/复核 四件套，秒级）
+    # 涨跌停事件展示特征（updown×kpl join + 原因分解）→ limit_events.parquet，
+    # 供 Lushan 直读渲染（全量秒级；失败不阻断）
+    try:
+        from AshareData.datautils.dataloaders.feature_build.limit_events import (
+            build_limit_events_feature)
+        build_limit_events_feature()
+    except Exception as exc:
+        print(f'[limit_events] 展示特征更新跳过: {exc}')
     # KPL 细分/行级两阶段 AI 映射增量（无新数据秒退；API 不可用自动跳过不阻断；
     # 有新映射才重建实体）
     try:

@@ -35,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from AshareData.paths import BUILT_DATA_DIR, DAILY_KLINE_TS_DIR
+from AshareData.utils.exchanges_utils.a_open import get_trade_date_list
 from AshareData.utils.exchanges_utils.stock_utils import get_price_limit
 from AshareData.datautils.dataloaders.feature_build import feature_calc
 from AshareData.datautils.dataloaders.feature_build.feature_calc import (
@@ -42,7 +43,7 @@ from AshareData.datautils.dataloaders.feature_build.feature_calc import (
 from AshareData.datautils.dataloaders.feature_build.c1430_features import (
     build_c1430_frame, pseudo_bar)
 from AshareData.datautils.dataloaders.feature_build.model_ready import (
-    PAGE_SIZE, UPDOWN_SUB_COLUMNS, MARKET_SUB_COLUMNS)
+    PAGE_SIZE, UPDOWN_SUB_COLUMNS, MARKET_SUB_COLUMNS, part_glob)
 
 ROOT = os.path.join(BUILT_DATA_DIR, 'loader_npy_c1430')
 KLINE_DIR = os.path.join(ROOT, 'kline')
@@ -68,11 +69,16 @@ def _lim_up():
     return _LIM, _UP
 
 
-def lim_map_for(code, raw_df):
-    """{date8: (up, dn, no_limit)}：limit_price.parquet 为准；缺日按 ratio 规则合成。"""
-    lims, _ = _lim_up()
+def lim_up_for(code):
+    """该票 (lg, up_row) 源表切片。批量路径须在父进程调用后随任务分发——
+    worker 各自 _lim_up() = 16× 复制全市场表（单进程实测 +915MB，2026-12-03 打爆过 31G 整机）。"""
+    lims, ups = _lim_up()
+    return lims.get(code), ups.get(code.split('.')[1])
+
+
+def lim_map_for(code, raw_df, lg):
+    """{date8: (up, dn, no_limit)}：lg=该票 limit 行（lim_up_for 切片，可 None）；缺日按 ratio 规则合成。"""
     out = {}
-    lg = lims.get(code)
     if lg is not None:
         for dd, u, dn, nl in zip(*lg):
             out[str(int(dd))] = (float(u), float(dn), bool(nl))
@@ -98,8 +104,12 @@ def _stored_cols(kline_dir):
         return json.load(f)['cols']
 
 
-def write_code_pages(kline_dir, code, df):
-    """df（含 trade_date_idx 列）→ kline_dir/code 分页 npy；列序锁 columns.json。"""
+def write_code_pages(kline_dir, code, df, rebuild=False):
+    """df（含 trade_date_idx 列）→ kline_dir/code 分页 npy；列序锁 columns.json。
+
+    rebuild=True 全页重写（复权锚点漂移票必须：封存页旧锚点值与新尾页之间会留
+    假涨跌接缝，除权日实测 −1.7% 假跳变）。
+    """
     cols = _stored_cols(kline_dir)
     missing = [c for c in cols if c not in df.columns]
     assert not missing, f'{code} 缺列 {missing}'
@@ -111,7 +121,11 @@ def write_code_pages(kline_dir, code, df):
     n_pages = (n + PAGE_SIZE - 1) // PAGE_SIZE if n else 0
     for k in range(max(0, n_pages - 1)):
         target = os.path.join(d, f'part_{k:05d}.npy')
-        if not os.path.exists(target):
+        # 封存页只在「存在且满页」时跳过（同 build_all_feature._write_pages，
+        # 旧尾页变封存页不补写会丢行，2026-12-04 丢行事故）。
+        ok = (os.path.exists(target)
+              and np.load(target, mmap_mode='r').shape[0] == PAGE_SIZE)
+        if rebuild or not ok:
             tmp = f'{target}.tmp{os.getpid()}.npy'
             np.save(tmp, x[k * PAGE_SIZE:(k + 1) * PAGE_SIZE])
             os.replace(tmp, target)
@@ -136,6 +150,8 @@ def _stored_tail_tdi(kline_dir, code):
         return -1
     cols = _stored_cols(kline_dir)
     a = np.load(parts[-1], mmap_mode='r')
+    if a.shape[0] == 0:            # 空页（删行/异常遗留）→ 视同无行
+        return -1
     return int(a[-1, cols.index('trade_date_idx')])
 
 
@@ -246,19 +262,25 @@ def finish_key_tables(ud_rows, tdi_min):
 
 
 # ---------------- 金函数同源的单票 1430 行 ----------------
-def _c1430_frame(code, df_full, raw_df, qfq_df, m15_df):
-    """build_c1430_frame 同源装配（lim 缺日合成）→ (df_1430, ud_df, valid, st_arr)。"""
-    lim_map = lim_map_for(code, raw_df)
-    bare = code.split('.')[1]
+def _c1430_frame(code, df_full, raw_df, qfq_df, m15_df, lim_up=None):
+    """build_c1430_frame 同源装配（lim 缺日合成）→ (df_1430, ud_df, valid, st_arr)。
+
+    lim_up=(lg, up_row) 为该票两张源表切片（lim_up_for），批量路径必传；
+    None=单进程兜底走 _lim_up() 进程级缓存。
+    """
+    if lim_up is None:
+        lim_up = lim_up_for(code)
+    lim_map = lim_map_for(code, raw_df, lim_up[0])
     return build_c1430_frame(df_full, raw_df, qfq_df, m15_df,
-                             lim_map, _lim_up()[1].get(bare))
+                             lim_map, lim_up[1])
 
 
-def c1430_sync_code(code, df_full):
+def c1430_sync_code(code, df_full, lim_up=None, rebuild=False):
     """日更钩子：df_full（build_merged_feature 产物）→ kline_1430 尾页 + 新日键行。
 
     t0 = 该票 kline_1430 已存尾行 tdi（先读后写）；df 落后于 store（max<t0）秒退，
     同日行照算（盘中临时行的官方 lim 精修走这条）。返回 (ud_rows, t0)。
+    rebuild=复权锚点漂移等需全页重写（透传 write_code_pages）。
     """
     t0 = _stored_tail_tdi(KLINE1430_DIR, code)
     new_tdi = int(df_full['trade_date_idx'].max())
@@ -267,14 +289,30 @@ def c1430_sync_code(code, df_full):
     raw_df = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
     qfq_df = read_kline('daily', code)
     m15_df = read_kline('m15', code)
-    df_1430, ud_df, valid, st_arr = _c1430_frame(code, df_full, raw_df, qfq_df, m15_df)
-    write_code_pages(KLINE1430_DIR, code, df_1430)
+    df_1430, ud_df, valid, st_arr = _c1430_frame(
+        code, df_full, raw_df, qfq_df, m15_df, lim_up)
+    write_code_pages(KLINE1430_DIR, code, df_1430, rebuild)
     ud = [r for r in (ud_df.to_dict('records') if len(ud_df) else [])
           if int(r['trade_date_idx']) >= t0]
     return ud, t0
 
 
-def c1430_today_code(code, today8):
+def _load_1430_hist(code):
+    """kline_1430 全史（mmap 页 concat；date 由日历还原）。无页返回 None。"""
+    parts = sorted(glob.glob(part_glob(code, KLINE1430_DIR)))
+    if not parts:
+        return None
+    cols = _stored_cols(KLINE1430_DIR)
+    x = np.concatenate([np.load(p, mmap_mode='r', allow_pickle=False)
+                        for p in parts])
+    df = pd.DataFrame(x, columns=cols)
+    cal = np.asarray([int(d) for d in get_trade_date_list()], dtype=np.int64)
+    df['date'] = cal[df['trade_date_idx'].to_numpy(np.int64)].astype(str)
+    df['code'] = code
+    return df
+
+
+def c1430_today_code(code, today8, lim_up=None):
     """盘中入口：今天临时行（伪日K）→ 双尾页 + 今天键行。返回 (ud_rows, t0)。
 
     m15 今天不足 12 根（≤1430）⇒ 返回 ([], -1)（今日无法产 1430 行，跳过该票）。
@@ -282,6 +320,12 @@ def c1430_today_code(code, today8):
     raw_hist = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
     if len(raw_hist) < 60:
         return [], -1
+    # 今日行已完成（尾行 tdi=今日）秒退：1430 行是终值（只依赖 ≤14:30 数据），
+    # 重跑/补跑时不重算（2026-12-04 提速）。
+    t0 = _stored_tail_tdi(KLINE1430_DIR, code)
+    from AshareData.utils.exchanges_utils.a_open import get_trade_date_idx
+    if t0 >= int(get_trade_date_idx(today8)):
+        return [], t0
     m15_df = read_kline('m15', code)
     day = m15_df[m15_df['date'].astype(str).str.replace('-', '') == today8]
     bar = pseudo_bar(day.sort_values('time') if len(day) else day)
@@ -330,7 +374,6 @@ def c1430_today_code(code, today8):
                            ignore_index=True)
         return df
 
-    t0 = _stored_tail_tdi(KLINE1430_DIR, code)
     feature_calc.read_kline = _wrapped
     try:
         df_full, _ = build_merged_feature(code, rebuild=False)
@@ -338,8 +381,28 @@ def c1430_today_code(code, today8):
         feature_calc.read_kline = orig
     if df_full is None or not len(df_full):
         return [], -1
-    df_1430, ud_df, valid, st_arr = _c1430_frame(
-        code, df_full, raw_ext, qfq_ext, m15_df)
+    # 盘中只算今日行（2026-12-04 提速，12.8min→~2min）：历史 1430 行在库且为终值，
+    # 尾窗 300 行与全史金函数末行实测等价（max 相对差 5e-10）；全史 lim_map 2.9s/票
+    # + 全史逐行循环是慢因。今日行算完拼回全史、write_code_pages 只写尾页。
+    _D = lambda s: str(s).replace('-', '')
+    W = 300
+    tdi_today = int(df_full['trade_date_idx'].iloc[-1])
+    d0 = _D(df_full['date'].iloc[-W]) if len(df_full) > W else '00000000'
+    df_tail = df_full[df_full['date'].map(_D) >= d0].reset_index(drop=True)
+    raw_tail = raw_ext[raw_ext['date'].map(_D) >= d0]
+    qfq_tail = qfq_ext[qfq_ext['date'].map(_D) >= d0]
+    m15_tail = m15_df[m15_df['date'].map(_D) >= d0]
+    df_1430_tail, ud_df, valid, st_arr = _c1430_frame(
+        code, df_tail, raw_tail, qfq_tail, m15_tail, lim_up)
+    today_1430 = df_1430_tail[
+        df_1430_tail['trade_date_idx'].astype(np.int64) >= tdi_today]
+    old_1430 = _load_1430_hist(code)
+    if old_1430 is not None and len(old_1430):
+        df_1430 = pd.concat(
+            [old_1430[old_1430['trade_date_idx'].astype(np.int64) < tdi_today],
+             today_1430], ignore_index=True)
+    else:
+        df_1430 = today_1430
     write_code_pages(KLINE_DIR, code, df_full)
     write_code_pages(KLINE1430_DIR, code, df_1430)
     ud = [r for r in (ud_df.to_dict('records') if len(ud_df) else [])
@@ -349,15 +412,21 @@ def c1430_today_code(code, today8):
 
 # ---------------- 驱动（--today 全市场） ----------------
 def update_today(today8, codes=None, workers=8):
+    import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
+    from AshareData.utils.exchanges_utils import stock_utils
     if codes is None:
         codes = sorted(f[:-4] for f in os.listdir(DAILY_KLINE_TS_DIR)
                        if f.endswith('.csv') and not f.startswith('_'))
     print(f'[c1430-today] {len(codes)} 票 → {today8}', flush=True)
     ud_all, t0_min, done, skipped = [], None, 0, 0
     t0 = time.time()
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(c1430_today_code, c, today8): c for c in codes}
+    # 预热 _limit_table 后 fork：worker 经 COW 共享全表缓存（同 build_base_feature）
+    stock_utils._limit_table()
+    with ProcessPoolExecutor(max_workers=workers,
+                             mp_context=mp.get_context('fork')) as pool:
+        futs = {pool.submit(c1430_today_code, c, today8, lim_up_for(c)): c
+                for c in codes}
         for i, fut in enumerate(as_completed(futs), 1):
             ud, t0c = fut.result()
             ud_all.extend(ud)
@@ -389,7 +458,7 @@ def main():
     ap = argparse.ArgumentParser(description='1430 行增量更新（盘中今日行）')
     ap.add_argument('--today', default='', help='目标日 YYYYMMDD（缺省=今天，盘中窗口校验）')
     ap.add_argument('--codes', type=int, default=0, help='只跑前 N 只（0=全量）')
-    ap.add_argument('--workers', type=int, default=8)
+    ap.add_argument('--workers', type=int, default=16)
     a = ap.parse_args()
     from AshareData.utils.exchanges_utils.a_open import (
         get_target_trade_date, is_c1430_window)

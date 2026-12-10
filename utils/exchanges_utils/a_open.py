@@ -1,4 +1,5 @@
 import json
+import os
 from AshareData.paths import META_DIR
 from datetime import datetime, time as dt_time
 
@@ -56,7 +57,13 @@ def get_trade_date_idx(date):
     return trade_date_dict[date]
 
 def is_c1430_window(now=None):
-    """14:30~15:00 盘中窗口（含 14:30，不含 15:00）且今天是交易日 ⇒ 可产今天 1430 特征。"""
+    """14:30~15:00 盘中窗口（含 14:30，不含 15:00）且今天是交易日 ⇒ 可产今天 1430 特征。
+
+    fake 逃生门（2026-12-04）：环境变量 LUSHAN_FORCE_C1430=1 ⇒ 恒 True（含子进程，
+    Popen 继承 env），用于收盘后复盘/冒烟盘中链；正式使用请勿设置。
+    """
+    if os.environ.get("LUSHAN_FORCE_C1430", "") not in ("", "0"):
+        return True
     now = now or datetime.now()
     return (now.strftime('%Y%m%d') in set(get_trade_date_list())
             and dt_time(14, 30) <= now.time() < dt_time(15, 0))

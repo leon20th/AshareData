@@ -235,6 +235,11 @@ def build_merged_feature(code, rebuild=False):
     # 临时行被真实日行替换 / 供应商修订）⇒ 丢尾行回锚一行、仅重算该行；
     # 一致时零影响（逐位不变）。对比列与漂移检测同风格（float64 精确对比）。
     if old_df is not None and len(old_df):
+        # 尾行完整性判据（2026-12-07「标记」）：尾行 m15 槽有非有限值 ⇒ 该行建自
+        # 盘中部分数据（如缺 15:00 bar）⇒ 丢尾行回锚重算；m15 源补齐后自愈。
+        _m15c = [c for c in old_df.columns if str(c).startswith('m15_')]
+        _dirty = bool(_m15c) and not bool(np.isfinite(
+            old_df.iloc[-1][_m15c].to_numpy(np.float64)).all())
         _tail_date = str(old_df['date'].iloc[-1])
         _src = daily_raw[daily_raw['date'].astype(str) == _tail_date]
         if len(_src):
@@ -243,8 +248,10 @@ def build_merged_feature(code, rebuild=False):
             _a = old_df.iloc[-1][_cols].to_numpy(np.float64)
             _b = _src.iloc[-1][_cols].to_numpy(np.float64)
             if not np.allclose(_a, _b, rtol=0, atol=1e-6, equal_nan=True):
-                old_df = old_df.iloc[:-1]
-                pq_max_date = old_df['date'].max() if len(old_df) else None
+                _dirty = True
+        if _dirty:
+            old_df = old_df.iloc[:-1]
+            pq_max_date = old_df['date'].max() if len(old_df) else None
     # 复权锚点漂移检测：当前 qfq 与锚点历史在重叠日期按常数比例缩放 ⇒ 全量重算。
     # 阈值 1e-5（相对）：远超 float32 噪声底线（~1e-7）、远小于任何真实分红因子
     # （≥1e-3）；旧阈值 atol=1e-9 比浮点噪声还紧 ⇒ 纯噪声被误判漂移（2026-12-05

@@ -34,6 +34,7 @@ import tqdm
 from torch.utils.data import DataLoader, Dataset, default_collate
 
 from AshareData.paths import BASE_FEATURE_DIR, BUILT_DATA_DIR
+from AshareData.utils.exchanges_utils.stock_utils import get_code_idx
 from AshareData.datautils.dataloaders.feature_build.model_ready import (
     CORE_REQUIRED_COLUMNS,
     Daily_tech_COLUMNS,
@@ -92,32 +93,47 @@ class _PagedCodeArray:
         return self.shape[0]
 
     def __array__(self, dtype=None) -> np.ndarray:
-        out = self._global_rows(np.arange(self.shape[0], dtype=np.int64))[:, self._col_idx]
+        out = self._gather(np.arange(self.shape[0], dtype=np.int64),
+                           np.arange(len(self._col_idx), dtype=np.int64))
         return out.astype(dtype) if dtype is not None else out
 
-    def _global_rows(self, idxs: np.ndarray) -> np.ndarray:
-        g = idxs + self._row0
-        p = np.searchsorted(self._offs, g, side="right") - 1
-        out = np.empty((len(g), self._full_ncols), dtype=np.float32)
-        for k in range(len(self._pages)):
-            m = p == k
-            if m.any():
-                out[m] = self._pages[k][g[m] - self._offs[k]]
-        return out
-
-    def _rows(self, rows) -> np.ndarray:
+    def _resolve_rows(self, rows) -> np.ndarray:
+        """行选择器（int/slice/bool 数组/整数数组）→ int64 行号（视图局部，负值回绕）。"""
         n = self.shape[0]
         if isinstance(rows, (int, np.integer)):
             i = int(rows)
-            return self._global_rows(np.array([i + n if i < 0 else i], dtype=np.int64))[0]
+            return np.array([i + n if i < 0 else i], dtype=np.int64)
         if isinstance(rows, slice):
             lo, hi, st = rows.indices(n)
-            return self._global_rows(np.arange(lo, hi, st, dtype=np.int64))
+            return np.arange(lo, hi, st, dtype=np.int64)
         if isinstance(rows, np.ndarray) and rows.dtype == bool:
             rows = np.nonzero(rows)[0]
         idxs = np.asarray(rows, dtype=np.int64)
-        idxs = np.where(idxs < 0, idxs + n, idxs)
-        return self._global_rows(idxs)
+        return np.where(idxs < 0, idxs + n, idxs)
+
+    def _gather(self, idxs: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """行×模型列 → (len(idxs), len(cols)) float32，**窄 gather**：每页只拷贝请求列。
+
+        旧 _global_rows 无论取几列都先物化 (行×全 190 列) 再挑列 ⇒ 单列读放大
+        190×（质量门 35 列全史扫描 ×2 dataset = 每次 build ~63s 的根因）。
+        连续行段走页切片（视图零拷贝）+ 窄列收集；散行用双索引直接收窄。
+        行序与旧 fancy-index 逐位一致。
+        """
+        g = idxs + self._row0
+        src = self._col_idx[cols]
+        p = np.searchsorted(self._offs, g, side="right") - 1
+        out = np.empty((len(g), len(src)), dtype=np.float32)
+        for k in range(len(self._pages)):
+            m = p == k
+            if not m.any():
+                continue
+            rk = g[m] - self._offs[k]
+            if (rk[-1] - rk[0] == len(rk) - 1
+                    and (len(rk) < 2 or bool((np.diff(rk) == 1).all()))):
+                out[m] = self._pages[k][rk[0]:rk[-1] + 1][:, src]
+            else:
+                out[m] = self._pages[k][rk[:, None], src[None, :]]
+        return out
 
     def _row_view(self, i0: int, i1: int) -> "_PagedCodeArray":
         offs = self._offs
@@ -136,16 +152,17 @@ class _PagedCodeArray:
         if not isinstance(item, tuple):
             if isinstance(item, slice) and item.step in (None, 1):
                 lo, hi, _ = item.indices(self.shape[0])
-                return self._row_view(lo, hi) if lo < hi else self._rows(item)[:, self._col_idx]
-            if isinstance(item, (int, np.integer)):
-                return self._rows(item)[self._col_idx]   # 单行 → 列映射
-            return self._rows(item)[:, self._col_idx]
+                return self._row_view(lo, hi) if lo < hi else self._gather(
+                    np.empty(0, dtype=np.int64), np.arange(len(self._col_idx), dtype=np.int64))
+            idxs = self._resolve_rows(item)
+            out = self._gather(idxs, np.arange(len(self._col_idx), dtype=np.int64))
+            return out[0] if isinstance(item, (int, np.integer)) else out
         rows, col = item
         if not isinstance(col, (int, np.integer)):
             raise NotImplementedError("列仅支持单个整数索引")
-        base = self._rows(rows)
-        j = int(self._col_idx[int(col)])
-        return base[j] if isinstance(rows, (int, np.integer)) else base[:, j]
+        idxs = self._resolve_rows(rows)
+        one = self._gather(idxs, np.array([int(col)], dtype=np.int64))
+        return one[0, 0] if isinstance(rows, (int, np.integer)) else one[:, 0]
 
 
 def _load_paged_code(code: str, model_cols: List[str],
@@ -154,10 +171,58 @@ def _load_paged_code(code: str, model_cols: List[str],
     parts = sorted(glob.glob(part_glob(code, kline_dir)))
     if not parts:
         return None
-    full = full_cols(kline_dir)
-    col_idx = [full.index(c) for c in model_cols if c in full]
+    col_idx = _col_idx_for(kline_dir, model_cols)
     pages = [np.load(p, mmap_mode="r", allow_pickle=False) for p in parts]
     return _PagedCodeArray(pages, col_idx)
+
+
+# (kline_dir, 模型列元组) → 全列下标：进程内缓存（旧版每票 full.index × 61 次字符串查找）。
+_COL_IDX_CACHE: Dict[Tuple[str, Tuple[str, ...]], List[int]] = {}
+
+
+def _col_idx_for(kline_dir: Optional[str], model_cols: List[str]) -> List[int]:
+    key = (str(kline_dir), tuple(model_cols))
+    hit = _COL_IDX_CACHE.get(key)
+    if hit is None:
+        full = full_cols(kline_dir)
+        hit = _COL_IDX_CACHE[key] = [full.index(c) for c in model_cols if c in full]
+    return hit
+
+
+# storage 进程级单槽缓存：同 config+数据指纹复用（逐日回放免每天重建 33k 个 mmap）。
+# 指纹 = 存储树 (文件数, 最新 mtime_ns)：页重写/键表更新都会刷新 ⇒ 自动重建。
+_STORAGE_CACHE: Dict[tuple, "_KlineDataStorage"] = {}
+
+
+def _tree_stamp(root: str) -> Tuple[int, int]:
+    cnt, mx = 0, 0
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            try:
+                m = os.stat(os.path.join(dirpath, f)).st_mtime_ns
+            except OSError:
+                continue
+            cnt += 1
+            if m > mx:
+                mx = m
+    return cnt, mx
+
+
+def _get_storage(cfg: "KlineDataConfig") -> "_KlineDataStorage":
+    root = cfg.loader_root or LOADER_NPY_DIR
+    meta = os.path.join(cfg.data_dir or BASE_FEATURE_DIR, "meta.json")
+    key = ((int(cfg.feature_len), tuple(cfg.special_codes or ()), cfg.loader_root,
+            bool(cfg.use_c1430), cfg.begin_date, cfg.end_date,
+            tuple(cfg.need_cols) if cfg.need_cols else None,
+            cfg.max_codes, cfg.data_dir),
+           _tree_stamp(root),
+           os.stat(meta).st_mtime_ns if os.path.exists(meta) else 0)
+    hit = _STORAGE_CACHE.get(key)
+    if hit is None:
+        hit = _KlineDataStorage(config=cfg)
+        _STORAGE_CACHE.clear()   # 单槽：旧指纹条目即失效，防多份全市场 storage 驻留
+        _STORAGE_CACHE[key] = hit
+    return hit
 
 
 @dataclass
@@ -213,6 +278,9 @@ class _KlineDataStorage:
         self.code_arrays: Dict[str, np.ndarray] = {}        # code → (n, n_cols) float32
         self.code_columns: List[str] = []                    # 列名顺序
         self.code_arrays_1430: Dict[str, np.ndarray] = {}    # code → (n, n_diff) 1430 变体
+        # 行坏位缓存：(code, need_m15, last_tdi) → (n,) int8。train/val/逐日回放共用
+        # 一份（旧版每 dataset 各扫一遍全史 35 列）。
+        self._row_bad_cache: Dict[tuple, np.ndarray] = {}
 
         files = sorted(
             d for d in os.listdir(self.kline_dir)
@@ -220,6 +288,15 @@ class _KlineDataStorage:
         )
         if self.special_codes:
             files = [d for d in files if d in self.special_codes]
+        else:
+            # 固定股票宇宙（2026-12-04 用户令）：模型数据管线只认 code_list_append.json
+            # 冻结宇宙（V=5183）；宇宙外票（code_idx=-1）保留在存储供 UI 展示、不进
+            # 模型批（负索引别名污染事故 2026-12-04）。special_codes 显式点名不拦。
+            _n0 = len(files)
+            files = [d for d in files if get_code_idx(d) >= 0]
+            if len(files) != _n0:
+                logger.info("universe filter: %d → %d codes（剔除 %d 宇宙外票）",
+                            _n0, len(files), _n0 - len(files))
         if self.config.max_codes is not None:
             files = files[: self.config.max_codes]
 
@@ -576,14 +653,21 @@ class _KlineDataset(Dataset):
         self._m15_cols = [i for i, n in enumerate(self._columns)
                           if str(n).startswith("m15_")]
         self._vol_idx = self._columns.index("volume") if "volume" in self._columns else None
+        # c1430（2026-12-07）：use_c1430 时数据末行 = 14:30 快照伪行，1445/1500 槽天然
+        # 未到（kline_1430 同约定置 0）；m15 完整度门只豁免该行的这两槽——否则盘中
+        # （真正的 14:30~15:00）所有窗口都以该行为尾 ⇒ 整窗被剔、val 全空、
+        # 实盘 rollout 报「无可用交易日数据」。历史行/其余口径不变。
+        self._c1430_gate = bool(getattr(storage, "_c1430_on", False))
+        self._c1430_slots = {j for j in self._m15_cols
+                             if str(self._columns[j]).startswith(("m15_1445_", "m15_1500_"))}
 
         # YYYYMMDD 日期范围 → trade_dates 下标范围
         lo = storage._date_to_idx_or_bisect(int(target_begin)) if target_begin else 0
         hi = storage._date_to_idx_or_bisect(int(target_end)) + 1 if target_end else len(storage.trade_dates)
         # fake 目标日的「最新数据日」= 全体票末行的最大 tdi（trade_dates 是完整日历，可能
-        # 比已入库数据更靠后，故不能用 len-1）。
+        # 比已入库数据更靠后，故不能用 len-1）。c1430 门豁免同样需要该值圈定伪行。
         last_tdi = -1
-        if self._fake_tail:
+        if self._fake_tail or self._c1430_gate:
             for _st in storage.code_arrays.values():
                 if _st.shape[0]:
                     _d = int(_st[-1, self._date_col_idx])
@@ -599,36 +683,25 @@ class _KlineDataset(Dataset):
             # valid 指向窗口最后一行（包含），窗口 = [valid-total_len+1, valid+1)
             valid = np.arange(self.total_len - 1, n, dtype=np.int64)
             target_dates = stacked[valid, self._date_col_idx].astype(np.int64)
-            valid = valid[(target_dates >= lo) & (target_dates < hi)]
+            last_date_val = int(target_dates[-1]) if target_dates.size else -1
+            in_rng = (target_dates >= lo) & (target_dates < hi)
+            dates = target_dates[in_rng]
+            valid = valid[in_rng]
 
             if valid.shape[0] == 0:
                 continue
 
-            # 窗口质量过滤：isST / isNew / m15（向量化 cumsum）
+            # 窗口质量过滤：isST / isNew / m15（向量化 cumsum）。
+            # 坏位一次窄块 gather 算出并挂 storage 缓存（train/val/逐日回放复用）。
             window_starts = valid - self.total_len + 1
-            bad = np.zeros(n, dtype=np.int64)
-            if self._is_st_idx is not None:
-                bad |= (stacked[:, self._is_st_idx] != 0).astype(np.int64)
-            if self._is_new_idx is not None:
-                bad |= (stacked[:, self._is_new_idx] != 0).astype(np.int64)
-            if need_m15:
-                if self._m15_idx is not None:
-                    bad |= (stacked[:, self._m15_idx] <= 0).astype(np.int64)
-                elif self._m15_cols:
-                    # npy 产物无 m15_complete；用任一 m15_* 非有限值作为“不全”的等价
-                    # 位，避免 NaN 经 nan_to_num 变 0 混入训练。storage 数组代理只支持
-                    # 单列索引，逐列 OR。**只在当日日K正常交易(volume>0)时才算不全**：
-                    # 停牌日 m15 缺 bar 是正常语义（volume=0 或 NaN ⇒ 判 False）。
-                    if self._vol_idx is not None:
-                        traded = np.asarray(stacked[:, self._vol_idx]) > 0
-                    else:
-                        traded = np.ones(n, dtype=bool)
-                    for _j in self._m15_cols:
-                        bad |= (traded & ~np.isfinite(
-                            np.asarray(stacked[:, _j]))).astype(np.int64)
-            cumbad = np.concatenate(([0], np.cumsum(bad)))
+            bkey = (code, bool(need_m15), int(last_tdi))
+            bad = storage._row_bad_cache.get(bkey)
+            if bad is None:
+                bad = storage._row_bad_cache[bkey] = self._row_bad(stacked, n, need_m15, last_tdi)
+            cumbad = np.concatenate(([0], np.cumsum(bad, dtype=np.int64)))
             ok = (cumbad[valid + 1] - cumbad[window_starts]) == 0
             valid = valid[ok]
+            dates = dates[ok]
 
             # sample_ratio：建完样本池后随机丢弃
             if sample_ratio < 1.0 and valid.shape[0] > 0:
@@ -636,6 +709,7 @@ class _KlineDataset(Dataset):
                 rng = np.random.RandomState(sample_seed)
                 idx = rng.choice(valid.shape[0], size=keep, replace=False)
                 valid = valid[idx]
+                dates = dates[idx]
 
             # fake 目标日：该票末行 = 最新数据日 ⇒ 虚拟样本（end=n，窗口 =
             # 最后 total_len-1 行真实 + __getitem__ 伪造目标行；质量口径 = 这 60 行，
@@ -643,10 +717,9 @@ class _KlineDataset(Dataset):
             # 注册门 = 虚拟目标日 last_tdi+1 落在 target 范围内（target_end=None 时
             # hi=len(日历)，日历恰止于数据末日的场景须放行）。build_loaders 传
             # target_end=next(end_date)：end_date<数据末日 ⇒ 门关 ⇒ 逐位不变、零成本。
-            dates = stacked[valid, self._date_col_idx].astype(np.int64)
             if (self._fake_tail and (target_end is None or last_tdi + 1 < hi)
                     and n >= self.total_len - 1
-                    and int(stacked[n - 1, self._date_col_idx]) == last_tdi
+                    and last_date_val == last_tdi
                     and cumbad[n] - cumbad[n - (self.total_len - 1)] == 0):
                 valid = np.concatenate((valid, [n]))
                 dates = np.concatenate((dates, [last_tdi + 1]))
@@ -668,6 +741,43 @@ class _KlineDataset(Dataset):
         self._n_samples = int(self._stock_idx.shape[0])
         self._codes = list(storage.code_arrays.keys())
 
+    def _row_bad(self, stacked, n: int, need_m15: bool, last_tdi: int) -> np.ndarray:
+        """逐行坏位（isST | isNew | m15 不全）→ (n,) int8。一次窄块 gather，逐位同旧门。
+
+        旧实现 35 列逐列读且每列物化全表 190 宽（190× 放大）；现一次 (n, ≤36)
+        窄 gather + 向量化。m15 判定语义不变：任一 m15_* 非有限=不全，但仅在当日
+        日K正常交易（volume>0）时判；c1430 伪行（末行=last_tdi）的 1445/1500 槽豁免。
+        """
+        cols = [j for j in (self._is_st_idx, self._is_new_idx, self._vol_idx)
+                if j is not None]
+        if need_m15:
+            cols += [self._m15_idx] if self._m15_idx is not None else list(self._m15_cols)
+        if not cols:
+            return np.zeros(n, dtype=np.int8)
+        block = stacked._gather(np.arange(n, dtype=np.int64),
+                                np.array(cols, dtype=np.int64))   # (n, ≤36) 窄块
+        at = {c: k for k, c in enumerate(cols)}
+        bad = np.zeros(n, dtype=np.int8)
+        if self._is_st_idx is not None:
+            bad |= (block[:, at[self._is_st_idx]] != 0).astype(np.int8)
+        if self._is_new_idx is not None:
+            bad |= (block[:, at[self._is_new_idx]] != 0).astype(np.int8)
+        if need_m15:
+            if self._m15_idx is not None:
+                bad |= (block[:, at[self._m15_idx]] <= 0).astype(np.int8)
+            elif self._m15_cols:
+                traded = ((block[:, at[self._vol_idx]] > 0) if self._vol_idx is not None
+                          else np.ones(n, dtype=bool))
+                miss = ~np.isfinite(block[:, [at[j] for j in self._m15_cols]])  # (n, 32)
+                if (self._c1430_gate and n > 0
+                        and int(stacked[n - 1, self._date_col_idx]) == last_tdi):
+                    slot_pos = [k for k, j in enumerate(self._m15_cols)
+                                if j in self._c1430_slots]
+                    if slot_pos:
+                        miss[n - 1, slot_pos] = False
+                bad |= (traded & miss.any(axis=1)).astype(np.int8)
+        return bad
+
     def set_epoch(self, epoch: int, start_offset: int = 0) -> None:
         # 样本排列不在 dataset 上存状态：由 _epoch_order() 从 (seed, epoch) 纯函数派生，
         # 主进程 sampler 与任意 worker 进程重算结果逐位一致，天然幂等、无持久 worker 陈旧问题。
@@ -684,13 +794,13 @@ class _KlineDataset(Dataset):
         end = int(self._intra_offset[pos])
         stacked = self.storage.code_arrays[self._codes[si]]
         if end >= stacked.shape[0]:        # fake-tail 虚拟样本：末 total_len-1 行真实 + 伪造目标行
-            rows = [stacked[end - self.total_len + 1 : end]]
-            fake = stacked[end - 1].copy()  # 目标行 = 末行（决策日）副本：close_tgt=close_dec ⇒ 0 收益
-            fake[self._date_col_idx] = float(stacked[end - 1, self._date_col_idx] + 1)
-            rows.append(fake[None, :])
-            window = np.concatenate(rows, axis=0)  # (total_len, n_cols)
+            win = np.asarray(stacked[end - self.total_len + 1 : end])
+            fake = win[-1].copy()  # 目标行 = 末行（决策日）副本：close_tgt=close_dec ⇒ 0 收益
+            fake[self._date_col_idx] = float(win[-1, self._date_col_idx] + 1)
+            window = np.concatenate([win, fake[None, :]], axis=0)  # (total_len, n_cols)
         else:
-            window = stacked[end - self.total_len + 1 : end + 1]  # (feature_len + horizon, n_cols)
+            # 一次物化整窗（旧路径在日期列/代码列/concat 三处重复 gather 同一窗口）
+            window = np.asarray(stacked[end - self.total_len + 1 : end + 1])  # (feature_len + horizon, n_cols)
 
         window_tdis = window[:, self._date_col_idx].astype(np.int64)
         window_cidx = int(window[0, self._code_col_idx])
@@ -751,10 +861,12 @@ class _KlineDataset(Dataset):
         merged = np.concatenate(all_arrays, axis=1)  # (total_len, all_cols)
         merged = np.nan_to_num(merged, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # 按列名返回完整窗口（含 feature + target），下游自行划分
+        # 按列名返回完整窗口（含 feature + target），下游自行划分。
+        # 一次转置拷贝后按行切视图（旧版逐列 .copy() = 每样本 ~70 次小分配）。
+        merged_t = np.ascontiguousarray(merged.T)   # (all_cols, total_len)
         out: Dict[str, torch.Tensor] = {}
         for i, col_name in enumerate(all_cols):
-            out[col_name] = torch.from_numpy(merged[:, i].copy())  # (total_len,)
+            out[col_name] = torch.from_numpy(merged_t[i])  # (total_len,)
         return out
 
 
@@ -955,6 +1067,7 @@ def build_train_and_val_dataloaders(
     fake_target_tail: bool = False,
     future_span: Optional[int] = None,
     storage_only: bool = False,
+    eval_only: bool = False,
 ) -> Tuple[Any, Optional[DataLoader]]:
     """构建训练/验证 DataLoader —— 数据唯一出口。
 
@@ -981,6 +1094,9 @@ def build_train_and_val_dataloaders(
     storage_only: 轻量模式——只构建 storage（范围/列由 config 决定）并返回
       (storage, None)，不构建 train/val 样本池与 DataLoader。预测/分析等只需
       storage 的调用方一律走这里（数据唯一出口）。
+    eval_only: 只建 val 侧（train_ds/train_loader=None）——rollout/评估回放等
+      不用 train 的调用方免付 train 样本池扫描。storage 进程内缓存复用：同
+      config+数据指纹的重复调用直接拿缓存（逐日回放免每天重建 mmap）。
     注意：storage 范围由 `config` 决定（须传日期=None 的全量 config，
     否则 fake_tail 的 last_tdi 判定与 eval 末日会错）；begin/end/split 三参只进
     两侧 dataset 的 target 窗口。
@@ -995,7 +1111,7 @@ def build_train_and_val_dataloaders(
         need_cols=need_cols,
         special_codes=special_codes
     )
-    storage = _KlineDataStorage(config=cfg)
+    storage = _get_storage(cfg)
     if storage_only:
         # 统一出口的轻量取 storage 模式：跳过样本池与 DataLoader 构建。
         return storage, None
@@ -1008,7 +1124,7 @@ def build_train_and_val_dataloaders(
     v_sort = sort_by_date if val_sort_by_date is None else bool(val_sort_by_date)
     v_group = group_by_date if val_group_by_date is None else bool(val_group_by_date)
 
-    train_ds = _KlineDataset(
+    train_ds = None if eval_only else _KlineDataset(
         storage, target_horizon=train_th, feature_len=feature_len,
         sample_ratio=train_sample_ratio, target_begin=begin_date, target_end=split_date,
         need_m15=need_m15, use_pct_rank=use_pct_rank, use_longhu=use_longhu,
@@ -1024,7 +1140,8 @@ def build_train_and_val_dataloaders(
         future_span=future_span,
     )
 
-    logger.info("[train] samples=%d, [val] samples=%d", len(train_ds), len(val_ds))
+    logger.info("[train] samples=%s, [val] samples=%d",
+                len(train_ds) if train_ds is not None else "-", len(val_ds))
 
     vbs = int(val_batch_size) if val_batch_size else int(batch_size)
     vnw = int(val_num_workers) if val_num_workers is not None else int(num_workers)
@@ -1033,7 +1150,9 @@ def build_train_and_val_dataloaders(
     # sampler 按侧独立判定：train 仅看 train 的 sort/group，val 仅看 v_sort/v_group。
     # （两侧共用一个判定会让「train=Order × val=DateGroup」的异构组合失效；
     #  v_* 默认跟随同名参 ⇒ 与旧实现等价。）
-    if sort_by_date or group_by_date:
+    if eval_only:
+        train_sampler = None
+    elif sort_by_date or group_by_date:
         train_sampler = _DateGroupBatchSampler(
             train_ds, batch_size, drop_last=train_drop_last,
             sort_by_date=sort_by_date, group_by_date=group_by_date,
@@ -1050,7 +1169,9 @@ def build_train_and_val_dataloaders(
         )
     else:
         val_sampler = _OrderBatchSampler(val_ds, vbs)
-    train_loader = DataLoader(train_ds, batch_sampler=train_sampler, num_workers=num_workers, pin_memory=pin_memory, persistent_workers=num_workers > 0, collate_fn=cf_tr)
+    train_loader = (None if eval_only else DataLoader(
+        train_ds, batch_sampler=train_sampler, num_workers=num_workers,
+        pin_memory=pin_memory, persistent_workers=num_workers > 0, collate_fn=cf_tr))
     val_loader = DataLoader(val_ds, batch_sampler=val_sampler, num_workers=vnw, pin_memory=pin_memory, persistent_workers=vnw > 0, collate_fn=cf_v)
 
     return train_loader, val_loader
