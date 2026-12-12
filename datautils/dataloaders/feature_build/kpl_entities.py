@@ -289,6 +289,13 @@ def build() -> None:
             node2e[nodes[i]] = eid
     ents = ents.drop(columns=['root'])
     ents.to_parquet(OUT_E, index=False)
+    # 非题材登记（nontheme_registry）：新实体自动分类/进复核队列，非阻断
+    try:
+        from AshareData.datautils.dataloaders.feature_build.nontheme_registry import (
+            sync as _nontheme_sync)
+        _nontheme_sync(ents)
+    except Exception as _exc:
+        print(f'[nontheme] 登记跳过: {_exc}')
 
     # ---- 别名表 ----
     al = st.copy()

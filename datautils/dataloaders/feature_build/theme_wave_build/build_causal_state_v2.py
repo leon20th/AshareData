@@ -30,7 +30,12 @@ B = "/home/leon/TradingMan/AshareData/dataset/built_data/misc"
 T0 = 6673                    # 计算区间起点（KPL 起点）；终点 = 交易日历末日（动态追新）
 O0 = 7101                    # 输出起点（通道数据完整，2020-01-03）
 W = 5
-TOL = 2                      # v2：连续 ≤TOL 个不活跃日不断池
+TOL = 5                      # v2：连续 ≤TOL 个不活跃日不断池
+                             # 2026-12-10 两轮扫描定档：软活跃度（7 种）与全跌日（6 种）
+                             # 全部不如纯沉默线；TOL=5 = 用户语义「≤5 天复活=同一周期」
+                             # 的精确实现（≤5td 快重启结构性归零：先导/脉冲链/余震 0/0/0），
+                             # 超长波 89→116 全为真大周期（化工 457td/锂电池 382td 等）；
+                             # TOL=6 只粘不赚（max 577）。展示层 display_pools 仍 tol=2。
 MCOLS = [f"m{i}{j}" for i in range(4) for j in range(4)]
 
 tds = a_open.trade_date_list
@@ -48,6 +53,12 @@ mem["tdi"] = mem.tdi.astype(int)
 mem["code"] = mem.code.astype(str).str.zfill(6)
 mem = mem[mem.primary & (mem.entity_id > 0) & mem.tdi.between(T0, T1)]
 mem = mem[["tdi", "code", "entity_id"]].drop_duplicates()
+# 非题材剔除（nontheme_registry 唯一事实源：状态/风格/财报/送转类伪题材，2026-12-10）
+from AshareData.datautils.dataloaders.feature_build.nontheme_registry import filtered_ids  # noqa: E402
+_nx = filtered_ids()
+_n0 = mem.entity_id.nunique()
+mem = mem[~mem.entity_id.isin(_nx)]
+print(f"[0] 非题材剔除 {len(_nx)} 实体 | 题材 {_n0} → {mem.entity_id.nunique()}")
 eids = np.sort(mem.entity_id.unique())
 eidx = {e: j for j, e in enumerate(eids)}
 print(f"[1] 成员 {len(mem):,} | {len(eids)} 题材 | {mem.code.nunique()} 只")
@@ -83,6 +94,8 @@ for e in eids:
                     prev_pk = float(pk)
                     ep += 1
                     start, pk, decay, pool, gap = t + 1, 0, 0, set(), 0
+            else:
+                start = t + 1                   # 波前休眠不计入波龄（2026-12-10 修）
             continue
         if not entrants:                        # 纯续池日：波不断但不产状态行
             gap = 0

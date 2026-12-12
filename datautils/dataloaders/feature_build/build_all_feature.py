@@ -25,6 +25,9 @@ from AshareData.datautils.dataloaders.feature_build.extra_features import (
 from AshareData.datautils.dataloaders.feature_build.kpl_features import (
     build_kpl_features
 )
+from AshareData.datautils.dataloaders.feature_build.vp15_rank import (
+    build as build_vp15_rank
+)
 from AshareData.datautils.dataloaders.feature_build.kpl_entities import (
     build as build_kpl_entities
 )
@@ -197,6 +200,7 @@ if __name__ == '__main__':
     build_pct_cross_rank(update=True)  # 依赖 base_feature，须在其后
     build_longhu_feature(update=True)
     build_stock_traits()                # 股性 traits 14 列（全量重建 ~10s；依赖 base_feature/updown/market）
+    build_vp15_rank()                   # vp15 排名特征（15 日量价积分截面排名；vp15_score/vp15_rank → vp15 键表）
     build_kpl_features(update=True)     # 开盘啦事件结构（依赖 scrap_kaipanla 产物）
     build_kpl_entities()                # KPL 题材实体化（实体/别名/成员/复核 四件套，秒级）
     # 涨跌停事件展示特征（updown×kpl join + 原因分解）→ limit_events.parquet，
