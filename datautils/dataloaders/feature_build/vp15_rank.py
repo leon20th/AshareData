@@ -37,6 +37,7 @@ from AshareData.datautils.dataloaders.feature_build.loader_tables import (  # no
 
 KL_DIR = '/home/leon/TradingMan/AshareData/dataset/kline_data/daily_kline_ts'
 OUT_PQ = f'{BUILT_DATA_DIR}/misc/vp15_rank.parquet'
+OUT_PQ_1430 = f'{BUILT_DATA_DIR}/misc/vp15_rank_1430.parquet'   # 盘中 14:30 口径（今日行=kline_1430 尾行快照）
 W, WT = 15, 10            # 滚动窗 15 交易日 / 10 日累计换手率
 ZT = 0.03                 # ZigZag 笔阈值（碎笔敏感性低，见头注）
 NEW_DAYS = 60             # is_new：上市 <60 交易日
@@ -94,7 +95,35 @@ def _seg_base(G, piv):
     return base, sign
 
 
-def build() -> pd.DataFrame:
+def _intraday_panel(after_tdi: int) -> pd.DataFrame:
+    """kline_1430 页尾行（tdi > after_tdi）→ date/code/t/turn/pctChg/isST 面板。
+
+    盘中 14:30 行：close/pctChg/turn/isST 均为 14:30 口径（update_c1430 尾行同步），
+    拼进日线面板尾部后按同一 ZigZag/排名口径出「今日」行（c1430 适配，2026-12-14）。"""
+    root = f'{BUILT_DATA_DIR}/loader_npy_c1430/kline_1430'
+    cols = json.load(open(f'{root}/columns.json'))['cols']
+    ix = [cols.index(c) for c in ('trade_date_idx', 'turn', 'pctChg', 'isST')]
+    d2s = a_open.trade_date_list
+    rows = []
+    for code in sorted(os.listdir(root)):
+        d = f'{root}/{code}'
+        if not os.path.isdir(d):
+            continue
+        parts = sorted(glob.glob(f'{d}/part_*.npy'))
+        if not parts:
+            continue
+        a = np.load(parts[-1], mmap_mode='r')
+        for tdi, turn, pct, st in np.asarray(a[-3:][:, ix], dtype=np.float64):
+            if int(tdi) > after_tdi:
+                rows.append((d2s[int(tdi)], code.split('.', 1)[-1], int(tdi),
+                             turn, pct, st))
+    return pd.DataFrame(rows, columns=['date', 'code', 't', 'turn', 'pctChg', 'isST'])
+
+
+def build(intraday: bool = False) -> pd.DataFrame:
+    """全量重算 vp15 排名面板。intraday=True = 盘中 14:30 口径（2026-12-14 适配）：
+    日线面板尾部拼 kline_1430 尾行（今日 14:30 行情），产物→vp15_rank_1430.parquet
+    （不碰日线表/键表，供 Lushan c1430 列与盘中口径使用）。"""
     # ---------- 1) 全市场面板 ----------
     files = sorted(glob.glob(f'{KL_DIR}/*.csv'))
     pre = {os.path.basename(f).split('.')[1]: os.path.basename(f).split('.')[0] + '.'
@@ -106,6 +135,13 @@ def build() -> pd.DataFrame:
     K['date'] = K.date.str.replace('-', '')
     K['code'] = K.code.str[-6:]
     K['t'] = K.date.map({d: i for i, d in enumerate(a_open.trade_date_list)})
+    if intraday:
+        extra = _intraday_panel(int(K.t.dropna().max()))
+        extra = extra[extra.code.isin(pre)]      # 无日线史/无前缀映射的票不掺
+        if extra.empty:                          # 非盘中窗口/链未产今日行 → 不重写旧表
+            print('[vp15-1430] kline_1430 无新于日线的行，跳过')
+            return pd.DataFrame()
+        K = pd.concat([K, extra], ignore_index=True)
     K = K.dropna(subset=['t']).drop_duplicates(['code', 't'])
     K['t'] = K.t.astype(int)
     K['full'] = K.code.map(pre) + K.code
@@ -178,6 +214,11 @@ def build() -> pd.DataFrame:
         'vp15_up': UP[ri_all, ci_all].astype(np.float32),
         'vp15_down': DN[ri_all, ci_all].astype(np.float32),
     }).sort_values(['trade_date_idx', 'code_idx']).reset_index(drop=True)
+    if intraday:
+        out.to_parquet(OUT_PQ_1430, index=False)
+        print(f'[vp15-1430] {len(out):,} 行 → vp15_rank_1430.parquet'
+              f'（今日行=14:30 快照，最新 {out.date.max()}）')
+        return out
     out.to_parquet(OUT_PQ, index=False)
     n = save_key_table('vp15', out, ['vp15_score', 'vp15_rank'], 0.0,
                        source='vp15_rank(20261212)')

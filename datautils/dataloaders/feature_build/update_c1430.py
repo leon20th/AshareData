@@ -473,6 +473,16 @@ def main():
         codes = sorted(f[:-4] for f in os.listdir(DAILY_KLINE_TS_DIR)
                        if f.endswith('.csv') and not f.startswith('_'))[:a.codes]
     update_today(today8, codes=codes, workers=a.workers)
+    # vp15 盘中适配（2026-12-14）：日线 vp15 表不含今日行 → 用 kline_1430 尾行重算
+    # 「今日」截面排名，写 vp15_rank_1430.parquet（Lushan c1430 的龙头值列读它）。
+    try:
+        t1 = time.time()
+        from AshareData.datautils.dataloaders.feature_build.vp15_rank import (
+            build as build_vp15_rank)
+        build_vp15_rank(intraday=True)
+        print(f'[c1430-today] vp15 1430 表刷新 {time.time() - t1:.0f}s', flush=True)
+    except Exception as exc:
+        print(f'[c1430-today] vp15 1430 表刷新跳过: {exc}', flush=True)
 
 
 if __name__ == '__main__':
