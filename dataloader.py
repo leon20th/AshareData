@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from datetime import datetime
+from functools import lru_cache
 import glob
 import json
 import os
@@ -62,6 +63,39 @@ from AshareData.utils.log_util import get_logger
 
 logger = get_logger("kline_dataset_build.dataloader_np")
 
+
+def _page_signature(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@lru_cache(maxsize=128)
+def _open_page(path, signature):
+    """每进程最多缓存 128 个分页 mmap，避免全市场数万页耗尽文件句柄。
+
+    不主动 close 淘汰的 mmap：短暂的 ndarray 切片仍可能引用它，最后一个引用
+    释放后由 NumPy 关闭。页被原子替换后旧 storage 不得混入新一代数据。
+    """
+    if _page_signature(path) != signature:
+        raise RuntimeError('行情数据已更新，请重新执行预测以重新加载数据')
+    page = np.load(path, mmap_mode='r', allow_pickle=False)
+    if _page_signature(path) != signature:
+        raise RuntimeError('行情数据已更新，请重新执行预测以重新加载数据')
+    return page
+
+
+class _NpyPage:
+    """只保存分页路径、版本和形状；访问时从有界缓存取得只读 mmap。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.signature = _page_signature(path)
+        self.shape = _open_page(path, self.signature).shape
+
+    def __getitem__(self, item):
+        return _open_page(self.path, self.signature)[item]
+
+
 class _PagedCodeArray:
     """只读分页矩阵视图：对外 (n_total, n_model)，底层 = 若干 (≤PAGE_SIZE, n_full) 页。
 
@@ -70,7 +104,7 @@ class _PagedCodeArray:
     （覆盖现有消费方的全部用法）。
     """
 
-    def __init__(self, pages: List[np.ndarray], col_idx: List[int],
+    def __init__(self, pages: List[Any], col_idx: List[int],
                  row0: int = 0, offs: Optional[np.ndarray] = None,
                  row_end: Optional[int] = None) -> None:
         self._pages = pages
@@ -167,12 +201,12 @@ class _PagedCodeArray:
 
 def _load_paged_code(code: str, model_cols: List[str],
                      kline_dir: Optional[str] = None) -> Optional[_PagedCodeArray]:
-    """打开某票全部分页（mmap），按 manifest 列名映射为模型列视图。"""
+    """登记某票分页路径/版本/形状，按 manifest 映射模型列；mmap 按需缓存。"""
     parts = sorted(glob.glob(part_glob(code, kline_dir)))
     if not parts:
         return None
     col_idx = _col_idx_for(kline_dir, model_cols)
-    pages = [np.load(p, mmap_mode="r", allow_pickle=False) for p in parts]
+    pages = [_NpyPage(p) for p in parts]
     return _PagedCodeArray(pages, col_idx)
 
 
@@ -219,8 +253,8 @@ def _get_storage(cfg: "KlineDataConfig") -> "_KlineDataStorage":
            os.stat(meta).st_mtime_ns if os.path.exists(meta) else 0)
     hit = _STORAGE_CACHE.get(key)
     if hit is None:
+        _STORAGE_CACHE.clear()   # 先释放缓存的旧 storage，再构建新一代（外部引用不受影响）。
         hit = _KlineDataStorage(config=cfg)
-        _STORAGE_CACHE.clear()   # 单槽：旧指纹条目即失效，防多份全市场 storage 驻留
         _STORAGE_CACHE[key] = hit
     return hit
 
@@ -324,6 +358,9 @@ class _KlineDataStorage:
         if self._c1430_on and not os.path.isdir(self.c1430_dir):
             raise FileNotFoundError(
                 f"use_c1430 需要 kline_1430 目录: {self.c1430_dir}")
+        if self._c1430_on:
+            daily_tdi_col = _full_cols.index('trade_date_idx')
+            c1430_tdi_col = full_cols(self.c1430_dir).index('trade_date_idx')
 
         if not files:
             logger.info("storage built: codes=0 skipped(short=0)")
@@ -354,6 +391,13 @@ class _KlineDataStorage:
                         f"kline_1430 与 kline 不对齐: {code} "
                         f"{None if arr1430 is None else arr1430.shape[0]} vs {arr.shape[0]}")
                 assert arr1430.shape[1] == len(self._c1430_cols), code
+                # 行数相同仍可能缺日/重复日；从已打开的 mmap 页校验真实日期轴，
+                # 防止按位置覆盖时把不同交易日的特征混在一起。
+                daily_tdi = np.concatenate([p[:, daily_tdi_col] for p in arr._pages])
+                c1430_tdi = np.concatenate([p[:, c1430_tdi_col] for p in arr1430._pages])
+                if (not np.array_equal(daily_tdi, c1430_tdi)
+                        or np.any(np.diff(daily_tdi) <= 0)):
+                    raise RuntimeError(f"kline_1430 与 kline 日期不对齐或重复: {code}")
             if self.begin_date is None and self.end_date is None:
                 view, view1430 = arr, arr1430
             else:

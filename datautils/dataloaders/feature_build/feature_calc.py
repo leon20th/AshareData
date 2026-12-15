@@ -8,7 +8,7 @@ from AshareData.paths import (BASE_FEATURE_DIR, DAILY_KLINE_TS_DIR,
 from AshareData.datautils.dataloaders.feature_build.feature_utils import *
 from AshareData.utils.exchanges_utils.a_open import get_trade_date_list
 from AshareData.datautils.dataloaders.feature_build.model_ready import (
-    part_glob, full_cols)
+    PAGE_SIZE, part_glob, full_cols)
 
 # daily 读口随管线（环境变量 ASHARE_DAILY_SOURCE：tushare 默认 / mix；update_all --daily 或
 # build_all_feature --daily-source 设置）：tushare→daily_kline_ts+kline_ts_reader；
@@ -231,6 +231,18 @@ def build_merged_feature(code, rebuild=False):
     if daily_raw.empty:
         return old_df, bool(rebuild)
     force = bool(rebuild)
+    # 源表补到的历史日期也必须回补，不能只看 max(date)。盘中尾行可能已领先
+    # 日线源一天；只追加会永久跳过后来补齐的昨日行。
+    if old_df is not None and len(old_df):
+        missing = daily_raw.loc[
+            (daily_raw['date'] <= pq_max_date)
+            & ~daily_raw['date'].isin(old_df['date']), 'date']
+        if len(missing):
+            keep = old_df['date'] < missing.min()
+            # 缺口进入封存页时必须重写，否则插入行会改变后续分页偏移。
+            force = force or int(keep.sum()) < ((len(old_df) - 1) // PAGE_SIZE) * PAGE_SIZE
+            old_df = old_df.loc[keep]
+            pq_max_date = old_df['date'].max() if len(old_df) else None
     # 尾行修正（2026-12-03 盘中临时行）：存储尾行与源表同日行不一致（盘中 1430
     # 临时行被真实日行替换 / 供应商修订）⇒ 丢尾行回锚一行、仅重算该行；
     # 一致时零影响（逐位不变）。对比列与漂移检测同风格（float64 精确对比）。
@@ -249,7 +261,8 @@ def build_merged_feature(code, rebuild=False):
             _b = _src.iloc[-1][_cols].to_numpy(np.float64)
             if not np.allclose(_a, _b, rtol=0, atol=1e-6, equal_nan=True):
                 _dirty = True
-        if _dirty:
+        # 日线源尚无同日行时不能丢弃盘中快照；否则下一交易日注入后会跳过它。
+        if _dirty and len(_src):
             old_df = old_df.iloc[:-1]
             pq_max_date = old_df['date'].max() if len(old_df) else None
     # 复权锚点漂移检测：当前 qfq 与锚点历史在重叠日期按常数比例缩放 ⇒ 全量重算。
@@ -289,4 +302,3 @@ def build_merged_feature(code, rebuild=False):
     if old_df is not None:
         return pd.concat([old_df, daily.dropna(axis=1, how='all')], ignore_index=True), force
     return daily, force
-    

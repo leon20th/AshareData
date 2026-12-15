@@ -119,13 +119,16 @@ def write_code_pages(kline_dir, code, df, rebuild=False):
     x = x.to_numpy(dtype=np.float32)
     n = x.shape[0]
     n_pages = (n + PAGE_SIZE - 1) // PAGE_SIZE if n else 0
+    old_parts = sorted(glob.glob(os.path.join(d, 'part_*.npy')))
+    old_tail = int(os.path.basename(old_parts[-1])[5:-4]) if old_parts else -1
     for k in range(max(0, n_pages - 1)):
         target = os.path.join(d, f'part_{k:05d}.npy')
         # 封存页只在「存在且满页」时跳过（同 build_all_feature._write_pages，
         # 旧尾页变封存页不补写会丢行，2026-12-04 丢行事故）。
         ok = (os.path.exists(target)
               and np.load(target, mmap_mode='r').shape[0] == PAGE_SIZE)
-        if rebuild or not ok:
+        # 原尾页即使已满，也可能有修订/补行；跨页追加时必须先重写再封存。
+        if rebuild or not ok or k == old_tail:
             tmp = f'{target}.tmp{os.getpid()}.npy'
             np.save(tmp, x[k * PAGE_SIZE:(k + 1) * PAGE_SIZE])
             os.replace(tmp, target)
@@ -153,6 +156,14 @@ def _stored_tail_tdi(kline_dir, code):
     if a.shape[0] == 0:            # 空页（删行/异常遗留）→ 视同无行
         return -1
     return int(a[-1, cols.index('trade_date_idx')])
+
+
+def _stored_tdis(kline_dir, code):
+    """日期轴用于双表完整性校验；尾日相同不代表中间没有缺行。"""
+    ix = _stored_cols(kline_dir).index('trade_date_idx')
+    parts = sorted(glob.glob(part_glob(code, kline_dir)))
+    return (np.concatenate([np.load(p, mmap_mode='r')[:, ix] for p in parts])
+            if parts else np.empty(0))
 
 
 # ---------------- 键表（updown 按 key upsert；market 从 store 重聚，全覆盖幂等） ----------------
@@ -195,7 +206,7 @@ def write_key_rows(name, df_new, cols):
 
 
 def _market_from_store(tdi_min):
-    """market_c1430 行（tdi >= tdi_min）从 kline_1430 尾页 + updown_c1430 键重聚。
+    """market_c1430 行（tdi >= tdi_min）从 kline_1430 相关页 + updown_c1430 键重聚。
 
     store 即真相：各票页行数不齐/新旧混杂都得到全截面覆盖；按 tdi upsert 幂等。
     """
@@ -219,18 +230,30 @@ def _market_from_store(tdi_min):
         parts = sorted(glob.glob(os.path.join(pdir, 'part_*.npy')))
         if not parts:
             continue
-        a = np.load(parts[-1], mmap_mode='r')
-        t = a[:, pi].astype(np.int64)
+        # 回补历史可能越过尾页；各票上市日期不同，不能只取每票最后一页，
+        # 否则较早日期的市场统计只剩短历史股票，覆盖掉原有完整截面。
+        selected = []
+        for part in reversed(parts):
+            page = np.load(part, mmap_mode='r')
+            if not len(page):
+                continue
+            if page[-1, pi] < tdi_min:
+                break
+            selected.append(page[page[:, pi] >= tdi_min][:, [pi, pc, pp, pa]])
+        if not selected:
+            continue
+        a = np.concatenate(selected)
+        t = a[:, 0].astype(np.int64)
         m = t >= tdi_min
         if not m.any():
             continue
         t = t[m]
-        cidx = a[m, pc].astype(np.int64)
+        cidx = a[m, 1].astype(np.int64)
         st = np.array([st_map.get(int(tt) * 100000 + int(cc), 0)
                        for tt, cc in zip(t, cidx)], dtype=np.float64)
         rows.append(np.column_stack([t.astype(np.float64),
-                                     a[m, pp].astype(np.float64),
-                                     a[m, pa].astype(np.float64), st]))
+                                     a[m, 2].astype(np.float64),
+                                     a[m, 3].astype(np.float64), st]))
     if not rows:
         return {}
     s = pd.DataFrame(np.concatenate(rows, axis=0),
@@ -278,14 +301,13 @@ def _c1430_frame(code, df_full, raw_df, qfq_df, m15_df, lim_up=None):
 def c1430_sync_code(code, df_full, lim_up=None, rebuild=False):
     """日更钩子：df_full（build_merged_feature 产物）→ kline_1430 尾页 + 新日键行。
 
-    t0 = 该票 kline_1430 已存尾行 tdi（先读后写）；df 落后于 store（max<t0）秒退，
-    同日行照算（盘中临时行的官方 lim 精修走这条）。返回 (ud_rows, t0)。
+    t0 = 该票 kline_1430 已存尾行 tdi（先读后写）；与已写入 kline 的 df 同步，
+    包括源表回卷。同日行照算（盘中临时行的官方 lim 精修走这条）。返回 (ud_rows, t0)。
     rebuild=复权锚点漂移等需全页重写（透传 write_code_pages）。
     """
     t0 = _stored_tail_tdi(KLINE1430_DIR, code)
     new_tdi = int(df_full['trade_date_idx'].max())
-    if new_tdi < t0:
-        return [], t0
+    t0 = min(t0, new_tdi)
     raw_df = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
     qfq_df = read_kline('daily', code)
     m15_df = read_kline('m15', code)
@@ -317,14 +339,15 @@ def c1430_today_code(code, today8, lim_up=None):
 
     m15 今天不足 12 根（≤1430）⇒ 返回 ([], -1)（今日无法产 1430 行，跳过该票）。
     """
-    raw_hist = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
-    if len(raw_hist) < 60:
+    raw_all = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
+    if len(raw_all) < 60:
         return [], -1
-    # 今日行已完成（尾行 tdi=今日）秒退：1430 行是终值（只依赖 ≤14:30 数据），
-    # 重跑/补跑时不重算（2026-12-04 提速）。
+    # 今日行已完成且双表日期完整对齐才秒退；仅比较尾日会掩盖历史缺行。
     t0 = _stored_tail_tdi(KLINE1430_DIR, code)
     from AshareData.utils.exchanges_utils.a_open import get_trade_date_idx
-    if t0 >= int(get_trade_date_idx(today8)):
+    if (t0 >= int(get_trade_date_idx(today8))
+            and np.array_equal(_stored_tdis(KLINE_DIR, code),
+                               _stored_tdis(KLINE1430_DIR, code))):
         return [], t0
     m15_df = read_kline('m15', code)
     day = m15_df[m15_df['date'].astype(str).str.replace('-', '') == today8]
@@ -332,10 +355,15 @@ def c1430_today_code(code, today8, lim_up=None):
     if bar is None:
         return [], -1
     o, h, l, c, v, a = bar
+    # 盘后补跑时源表可能已有今日终值，昨收必须取严格早于今天的行。
+    raw_hist = raw_all[raw_all['date'].str.replace('-', '') < today8]
+    if not len(raw_hist):
+        return [], -1
     pre_raw = float(raw_hist['close'].iloc[-1])           # 今天 preclose = 昨收（raw）
     if not pre_raw > 0:
         return [], -1
-    qfq_hist = read_kline('daily', code)
+    qfq_all = read_kline('daily', code)
+    qfq_hist = qfq_all[qfq_all['date'].astype(str).str.replace('-', '') < today8]
     if not len(qfq_hist):
         return [], -1
     scale = float(qfq_hist['close'].iloc[-1]) / pre_raw   # = qfq_preclose(T)/pre_raw(T)
@@ -361,8 +389,15 @@ def c1430_today_code(code, today8, lim_up=None):
 
     raw_row = _row(raw_hist, iso=True)
     qfq_row = _row(qfq_hist, iso=False)
-    raw_ext = pd.concat([raw_hist, raw_row], ignore_index=True)
-    qfq_ext = pd.concat([qfq_hist, qfq_row], ignore_index=True)
+    def _with_today(frame, row):
+        dates = frame['date'].astype(str).str.replace('-', '')
+        frame = frame.loc[dates <= today8]
+        # 已有完整日线时保留终值，不能重复注入或用伪日K覆盖。
+        return (frame if (dates == today8).any() else
+                pd.concat([frame, row.reindex(columns=frame.columns)], ignore_index=True))
+
+    raw_ext = _with_today(raw_all, raw_row)
+    qfq_ext = _with_today(qfq_all, qfq_row)
 
     code_outer = code
     orig = feature_calc.read_kline
@@ -370,13 +405,12 @@ def c1430_today_code(code, today8, lim_up=None):
     def _wrapped(kline_type='daily', code=None, end_date=None, **kw):
         df = orig(kline_type, code, end_date, **kw)
         if kline_type == 'daily' and code == code_outer and len(df):
-            df = pd.concat([df, qfq_row.reindex(columns=df.columns)],
-                           ignore_index=True)
+            df = _with_today(df, qfq_row)
         return df
 
     feature_calc.read_kline = _wrapped
     try:
-        df_full, _ = build_merged_feature(code, rebuild=False)
+        df_full, force = build_merged_feature(code, rebuild=False)
     finally:
         feature_calc.read_kline = orig
     if df_full is None or not len(df_full):
@@ -397,14 +431,23 @@ def c1430_today_code(code, today8, lim_up=None):
     today_1430 = df_1430_tail[
         df_1430_tail['trade_date_idx'].astype(np.int64) >= tdi_today]
     old_1430 = _load_1430_hist(code)
-    if old_1430 is not None and len(old_1430):
+    expected_hist = df_full.loc[df_full['trade_date_idx'] < tdi_today,
+                                'trade_date_idx'].to_numpy()
+    stored_hist = (old_1430.loc[old_1430['trade_date_idx'] < tdi_today,
+                               'trade_date_idx'].to_numpy()
+                   if old_1430 is not None else np.empty(0))
+    if not force and old_1430 is not None and np.array_equal(stored_hist, expected_hist):
         df_1430 = pd.concat(
             [old_1430[old_1430['trade_date_idx'].astype(np.int64) < tdi_today],
              today_1430], ignore_index=True)
     else:
-        df_1430 = today_1430
-    write_code_pages(KLINE_DIR, code, df_full)
-    write_code_pages(KLINE1430_DIR, code, df_1430)
+        # 覆盖层缺史/日期错位或复权漂移时不能只拼今日行，回到完整计算修复。
+        df_1430, ud_df, valid, st_arr = _c1430_frame(
+            code, df_full, raw_ext, qfq_ext, m15_df, lim_up)
+        force = True
+        t0 = int(df_full['trade_date_idx'].min())
+    write_code_pages(KLINE_DIR, code, df_full, force)
+    write_code_pages(KLINE1430_DIR, code, df_1430, force)
     ud = [r for r in (ud_df.to_dict('records') if len(ud_df) else [])
           if int(r['trade_date_idx']) >= t0]
     return ud, t0
@@ -438,8 +481,7 @@ def update_today(today8, codes=None, workers=8):
             if i % 500 == 0:
                 print(f'[c1430-today] {i}/{len(codes)} {time.time() - t0:.0f}s', flush=True)
     if t0_min is None:
-        print('[c1430-today] 无票产出（m15 今天不足？）', flush=True)
-        return {}
+        raise RuntimeError('尚无可用的今日 14:30 快照，请等分钟行情到齐后重试')
     # 副表补齐（2026-12-03）：updown/market 主键表随盘中链重发布——窗口历史位读
     # 这两张表，晚更缺席时近几日会读到默认值。来源=已有 parquet（增量、秒级）；
     # parquet 本身由每晚全量链的刮取步维护。
@@ -451,6 +493,29 @@ def update_today(today8, codes=None, workers=8):
     print(f'[c1430-today] 完成 有行 {done} 票 / 跳过 {skipped} 票（m15 今天不足）'
           f'  键表 {n}  elapsed={time.time() - t0:.0f}s', flush=True)
     return n
+
+
+def _publish_update_status(today8, state):
+    """发布整条快照链的状态；异常退出遗留 running 时，GUI 不采用当天半成品。"""
+    path = os.path.join(ROOT, 'c1430_status.json')
+    tmp = f'{path}.tmp{os.getpid()}'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump({'date': today8, 'state': state}, fh)
+    os.replace(tmp, path)
+
+
+def run_today_update(today8, codes=None, workers=16):
+    _publish_update_status(today8, 'running')
+    try:
+        update_today(today8, codes=codes, workers=workers)
+        t1 = time.time()
+        from AshareData.datautils.dataloaders.feature_build.vp15_rank import build as build_vp15_rank
+        build_vp15_rank(intraday=True)
+        print(f'[c1430-today] vp15 1430 表刷新 {time.time() - t1:.0f}s', flush=True)
+    except BaseException:
+        _publish_update_status(today8, 'failed')
+        raise
+    _publish_update_status(today8, 'ready')
 
 
 def main():
@@ -472,17 +537,7 @@ def main():
     if a.codes:
         codes = sorted(f[:-4] for f in os.listdir(DAILY_KLINE_TS_DIR)
                        if f.endswith('.csv') and not f.startswith('_'))[:a.codes]
-    update_today(today8, codes=codes, workers=a.workers)
-    # vp15 盘中适配（2026-12-14）：日线 vp15 表不含今日行 → 用 kline_1430 尾行重算
-    # 「今日」截面排名，写 vp15_rank_1430.parquet（Lushan c1430 的龙头值列读它）。
-    try:
-        t1 = time.time()
-        from AshareData.datautils.dataloaders.feature_build.vp15_rank import (
-            build as build_vp15_rank)
-        build_vp15_rank(intraday=True)
-        print(f'[c1430-today] vp15 1430 表刷新 {time.time() - t1:.0f}s', flush=True)
-    except Exception as exc:
-        print(f'[c1430-today] vp15 1430 表刷新跳过: {exc}', flush=True)
+    run_today_update(today8, codes=codes, workers=a.workers)
 
 
 if __name__ == '__main__':

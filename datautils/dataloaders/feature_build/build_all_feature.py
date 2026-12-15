@@ -54,13 +54,16 @@ def _write_pages(code, df, rebuild=False):
     n = x.shape[0]
     n_pages = (n + PAGE_SIZE - 1) // PAGE_SIZE if n else 0
     os.makedirs(code_dir(code), exist_ok=True)
+    old_parts = sorted(glob.glob(part_glob(code)))
+    old_tail = int(os.path.basename(old_parts[-1])[5:-4]) if old_parts else -1
     for k in range(max(0, n_pages - 1)):
         target = part_path(code, k)
         # 封存页只在「存在且满页」时跳过：旧尾页变封存页时行数<PAGE_SIZE，
         # 不补写会让新尾页从页界开始写、中间行永久丢失（2026-12-04 丢行事故）。
         ok = (os.path.exists(target)
               and np.load(target, mmap_mode='r').shape[0] == PAGE_SIZE)
-        if rebuild or not ok:
+        # 满尾页也可能被修订；新增下一页前必须写入最新内容，再转为封存页。
+        if rebuild or not ok or k == old_tail:
             tmp = f"{target}.tmp{os.getpid()}.npy"
             np.save(tmp, x[k * PAGE_SIZE:(k + 1) * PAGE_SIZE])
             os.replace(tmp, target)

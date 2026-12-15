@@ -190,9 +190,9 @@ def tech_c1430(C, H, L, Pc, Ph, Pl):
 
 # ---------- 伪日K / limit / turn 辅助 ----------
 def pseudo_bar(day_m15):
-    """当日 m15 前 12 根（≤1430）→ (o, h, l, c, v, a) raw。不足 12 根返回 None。"""
+    """当日 ≤14:30 的分钟线聚合；至少 12 根且必须包含 14:30 bar。"""
     h = day_m15[day_m15['time'] <= 1430]
-    if len(h) < 12:
+    if len(h) < 12 or not (h['time'] == 1430).any():
         return None
     return (float(h['open'].iloc[0]), float(h['high'].max()), float(h['low'].min()),
             float(h['close'].iloc[-1]), float(h['volume'].sum()), float(h['amount'].sum()))
