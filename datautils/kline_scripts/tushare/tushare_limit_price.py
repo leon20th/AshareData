@@ -76,19 +76,47 @@ def _board_nominal(ts_code):
     return 0.30 if bare in ('43', '83', '87', '88') else (0.20 if bare in ('30', '68') else 0.10)
 
 
+def _fetch_limit_rows(pro, td):
+    """分页取限价及接口自带前收盘价；不以日行情 inner join 丢掉停牌股。"""
+    parts = []
+    seen = set()
+    for offset in range(0, 100000, 5000):
+        page = pro.stk_limit(trade_date=td, limit=5000, offset=offset,
+                             fields='ts_code,trade_date,pre_close,up_limit,down_limit')
+        if page is None:
+            raise ValueError('stk_limit returned no response')
+        if page.empty:
+            break
+        required = ['ts_code', 'trade_date', 'pre_close', 'up_limit', 'down_limit']
+        if page[required].isna().any().any():
+            raise ValueError('stk_limit contains missing required values')
+        if not page['trade_date'].astype(str).eq(td).all():
+            raise ValueError('stk_limit returned a different date')
+        codes = set(page['ts_code'])
+        if len(codes) != len(page) or seen.intersection(codes):
+            raise ValueError('stk_limit pagination contains duplicate stocks')
+        seen.update(codes)
+        parts.append(page)
+        if len(page) < 5000:
+            break
+    else:
+        raise ValueError('stk_limit pagination did not terminate')
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def fetch_date(pro, td, universe, list_date):
     for a in range(3):
         try:
-            sl = pro.stk_limit(trade_date=td)
-            dl = pro.daily(trade_date=td)[['ts_code', 'pre_close']]
+            sl = _fetch_limit_rows(pro, td)
             break
         except Exception as e:
-            print(f'  retry {td}: {e}')
+            print(f'  retry {td}: {type(e).__name__}')
             time.sleep(1.5)
     else:
         return None
-    m = sl.merge(dl, on='ts_code', how='inner')
-    m = m[m['ts_code'].isin(universe)]
+    if sl.empty:
+        return pd.DataFrame(columns=COLS)
+    m = sl[sl['ts_code'].isin(universe)]
     if not len(m):
         return pd.DataFrame(columns=COLS)
     codes = m['ts_code'].str.replace(r'^(\d+)\.(\w+)$', r'\2.\1', regex=True).str.lower()
@@ -115,32 +143,41 @@ def main():
     meta = pd.read_parquet(META)
     universe = set(meta['ts_code'])
     list_date = dict(zip(meta['ts_code'], meta['list_date'].astype(str)))
-    end = args.end or time.strftime('%Y%m%d')
+    end = (args.end or time.strftime('%Y%m%d')).replace('-', '')
 
     if args.probe:
         td = next((d for d in reversed(TDS) if d <= end), None)
         df = fetch_date(pro, td, universe, list_date)
+        if df is None or df.empty:
+            raise SystemExit(f'[ALERT] probe {td}: 限价数据不可用')
         print(f'probe {td}: {len(df)} 行')
         print(df.head(3).to_string())
         return
 
-    log = set(json.load(open(LOG))) if os.path.exists(LOG) else set()
+    log = set()
+    if os.path.exists(LOG):
+        with open(LOG) as handle:
+            log = set(json.load(handle))
     if args.start:
-        todo = [d for d in TDS if max(FLOOR, args.start) <= d <= end]
+        todo = [d for d in TDS if max(FLOOR.replace('-', ''), args.start.replace('-', '')) <= d <= end]
     else:
-        todo = [d for d in TDS if FLOOR <= d <= end and d not in log]
+        todo = [d for d in TDS if FLOOR.replace('-', '') <= d <= end and d not in log]
     print(f'目标 {len(todo)} 个交易日（{todo[0] if todo else "-"} .. {todo[-1] if todo else "-"}）')
 
-    parts = []
+    parts, failed = [], []
     for i, td in enumerate(todo):
         df = fetch_date(pro, td, universe, list_date)
         if df is not None and len(df):
             parts.append(df)
             log.add(td)
+        else:
+            failed.append(td)
         if i % 50 == 0:
             print(f'[{i}/{len(todo)}] {td} {0 if df is None else len(df)} 行')
         time.sleep(0.16)
     if not parts:
+        if failed:
+            raise SystemExit(f'[ALERT] 限价缺失 {len(failed)} 个交易日: {failed}')
         print('无新数据')
         return
 
@@ -150,9 +187,12 @@ def main():
     all_df = (all_df.drop_duplicates(['code', 'date'], keep='last')
               .sort_values(['code', 'date']).reset_index(drop=True))
     all_df.to_parquet(OUT, index=False)
-    json.dump(sorted(log), open(LOG, 'w'))
+    with open(LOG, 'w') as handle:
+        json.dump(sorted(log), handle)
     print(f'落盘 {OUT}: {len(all_df)} 行, {all_df["code"].nunique()} 票, '
           f'{all_df["date"].nunique()} 个交易日, no_limit={int(all_df["no_limit"].sum())}')
+    if failed:
+        raise SystemExit(f'[ALERT] 限价缺失 {len(failed)} 个交易日（成功日期已保存，下次重试缺口）: {failed}')
 
 
 if __name__ == '__main__':

@@ -10,6 +10,8 @@
      ---------------------------   -------------   -----------------------------------------------
      OHLCV + 成交额/前收/涨跌幅    daily           未复权；vol 手→股（×100）、amount 千元→元（×1000）
      换手率 turn                   daily_basic     turnover_rate（=成交量/流通股，与 v2 自算同口径）
+     市盈率 pe / pe_ttm（aux）      daily_basic     pe、pe_ttm（亏损为空）；独立落 _aux/pe.parquet，
+                                                    不进 13 列主表（避免改变 base_feature 全字段列集/分页契约）
      isST（历史）                  stock_st        各交易日风险警示名单（tushare 官方接口，原样落库、不做推断）
      复权因子（aux，读时复权用）    adj_factor      全市场按交易日；不做复权计算，读时另折算
      名单/上市退市日                stock_basic     L/D/P 三态
@@ -30,9 +32,10 @@
   5. 老数据不移植（用户定案）：fresh 建库，不读旧库做历史覆盖。
 
 产物: daily_kline_ts/{sh.600000.csv} 13 列（未复权原值）；m15 由共用模块 kline_scripts/m15/update_m15.py 维护（m15_kline_ts，两管线共用）
-辅助: daily_kline_ts/_aux/（meta_tickers / adj_factor+日志 / prev_close）
+辅助: daily_kline_ts/_aux/（meta_tickers / adj_factor+日志 / pe+日志 / prev_close）
+      pe.parquet schema: code, date(YYYYMMDD int32), pe, pe_ttm
 用法:
-  python AshareData/datautils/kline_scripts/tushare/tushare_kline.py [--codes 600519,sz.000001] [--skip adj]
+  python AshareData/datautils/kline_scripts/tushare/tushare_kline.py [--codes 600519,sz.000001] [--skip adj,pe]
   python AshareData/datautils/kline_scripts/tushare/tushare_kline.py --latest   # 只问库状态，不抓数据
   python AshareData/datautils/kline_scripts/tushare/tushare_kline.py --probe    # 连通性/权限自检（不写数据）
 token: 环境变量 TUSHARE_TOKEN 优先，其次 AshareData/.keys/.tushare_token（单行纯文本；配置见 setup.sh）
@@ -63,6 +66,8 @@ AUX_DIR = os.path.join(TS_DIR, '_aux')
 META_F = os.path.join(AUX_DIR, 'meta_tickers.parquet')
 ADJ_F = os.path.join(AUX_DIR, 'adj_factor.parquet')
 ADJ_LOG = os.path.join(AUX_DIR, 'adj_fetch_log.json')
+PE_F = os.path.join(AUX_DIR, 'pe.parquet')
+PE_LOG = os.path.join(AUX_DIR, 'pe_fetch_log.json')
 PREV_F = os.path.join(AUX_DIR, 'prev_close.parquet')
 
 
@@ -277,8 +282,9 @@ def _ts_daily(ts_codes, start, end):
 
 
 def _ts_daily_basic(date):
-    return _call(lambda: _pro().daily_basic(trade_date=date, fields='ts_code,trade_date,turnover_rate'),
-                 'daily_basic')
+    return _call(lambda: _pro().daily_basic(
+        trade_date=date, fields='ts_code,trade_date,turnover_rate,pe,pe_ttm'),
+        'daily_basic')
 
 
 def _ts_adj(date):
@@ -359,7 +365,9 @@ class TushareKline:
     统一签名 update_<字段>(codes=None)：codes 为 None 时取 meta 全市场沪深（未上市/退市票按各自边界处理）。
     """
 
-    FIELDS = (('daily', 'OHLCV+前收/涨跌幅+停牌占位+换手率+isST'), ('adj', '复权因子（读时复权用）'))
+    FIELDS = (('daily', 'OHLCV+前收/涨跌幅+停牌占位+换手率+isST'),
+              ('pe', '市盈率 pe/pe_ttm（daily_basic → _aux/pe.parquet）'),
+              ('adj', '复权因子（读时复权用）'))
 
     def __init__(self, force=False):
         self.force = force                 # 强制重取（忽略缺口/已抓日志）
@@ -530,6 +538,54 @@ class TushareKline:
         done |= set(fetched)
         json.dump(sorted(done), open(ADJ_LOG, 'w'))
         logger.info(f'[adj] 新增 {n_rows[0]} 行（覆盖 {len(done)} 个交易日）')
+
+    def update_pe(self, codes=None):
+        """市盈率（daily_basic 的 pe / pe_ttm）：按交易日缺口全市场抓取，落 _aux/pe.parquet。
+
+        独立 aux 表（schema: code, date, pe, pe_ttm），不进 13 列日K主表；已抓交易日记
+        PE_LOG 增量锚。亏损股 pe/pe_ttm 为空（NaN）属正常口径；只有整日无返回才不记日志、
+        下轮重试。
+        """
+        cal, tgt = _cal(), self._target_date()
+        done = set() if self.force else (set(json.load(open(PE_LOG))) if os.path.exists(PE_LOG) else set())
+        todo = [d for d in cal if FLOOR <= d <= tgt and d not in done]
+        if not todo:
+            logger.info('[pe] 各交易日均已覆盖 → 跳过')
+            return
+        logger.info(f'[pe] 需抓 {len(todo)} 个交易日（全市场/日一次，{WORKERS} 线程）')
+        os.makedirs(AUX_DIR, exist_ok=True)
+        lock, buf, fetched = threading.Lock(), [], []
+        t0, cnt, n_rows = time.time(), [0], [0]
+
+        def work(dt):
+            r = _ts_daily_basic(_ymd(dt))
+            rows = None
+            if r is not None and len(r):
+                rows = pd.DataFrame({
+                    'code': [_local(x) for x in r['ts_code']],
+                    'date': pd.to_numeric(r['trade_date'], errors='coerce').astype('int32'),
+                    'pe': pd.to_numeric(r['pe'], errors='coerce'),
+                    'pe_ttm': pd.to_numeric(r['pe_ttm'], errors='coerce')})
+            with lock:
+                cnt[0] += 1
+                _progress(cnt[0], len(todo), t0, '[pe]', f'新增 {n_rows[0]} 行', every=100)
+                if rows is None:
+                    logger.warning(f'[pe] {dt} daily_basic 无返回（下轮重试该日）')
+                    return
+                buf.append(rows)
+                fetched.append(dt)
+                n_rows[0] += len(rows)
+                if len(buf) >= FLUSH_N:
+                    self._flush_pe(buf)
+                    buf.clear()
+
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            list(ex.map(work, todo))
+        if buf:
+            self._flush_pe(buf)
+        done |= set(fetched)
+        json.dump(sorted(done), open(PE_LOG, 'w'))
+        logger.info(f'[pe] 新增 {n_rows[0]} 行（覆盖 {len(done)} 个交易日）')
 
     # ==================== 内部：turn / isST（当日全市场接口） ====================
 
@@ -886,6 +942,17 @@ class TushareKline:
         both['adj_factor'] = pd.to_numeric(both['adj_factor'], errors='coerce')
         both.sort_values(['code', 'date']).to_parquet(ADJ_F)
 
+    def _flush_pe(self, frames):
+        new = pd.concat(frames, ignore_index=True)
+        old = pd.read_parquet(PE_F) if os.path.exists(PE_F) else None
+        both = new if old is None else pd.concat([old, new], ignore_index=True)
+        both = both.drop_duplicates(['code', 'date'], keep='last')
+        both['code'] = both['code'].astype('category')
+        both['date'] = both['date'].astype('int32')
+        both['pe'] = pd.to_numeric(both['pe'], errors='coerce')
+        both['pe_ttm'] = pd.to_numeric(both['pe_ttm'], errors='coerce')
+        both.sort_values(['code', 'date']).reset_index(drop=True).to_parquet(PE_F, index=False)
+
     # ==================== 内部：prev_close ====================
 
     def _load_prev(self):
@@ -1018,7 +1085,7 @@ def probe():
 def main():
     ap = argparse.ArgumentParser(description='日K tushare 版构建器（字段自维护：缺口与最小请求）')
     ap.add_argument('--codes', default='', help='逗号分隔，如 600519,sz.000001（缺省=全市场沪深）')
-    ap.add_argument('--skip', default='', help='跳过字段，目前仅 adj（turn/isST 已随 daily 一次写入）')
+    ap.add_argument('--skip', default='', help='跳过字段，如 adj,pe（turn/isST 已随 daily 一次写入）')
     ap.add_argument('--force', action='store_true', help='强制重取（忽略缺口/已抓日志）')
     ap.add_argument('--latest', action='store_true', help='只做整库状态问答（is_latest），不抓数据')
     ap.add_argument('--probe', action='store_true', help='接口连通/权限自检（不写数据）')

@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = "/data/TradingMan/agent_scratch/hot_map_20261022"
 B = "/home/leon/TradingMan/AshareData/dataset/built_data/misc"
 STAGES = ["build_first_date.py", "build_channel.py", "build_event_table.py",
-		  "build_causal_state.py", "build_waves.py", "build_amt_share.py"]
+		  "build_causal_state.py", "build_waves.py", "build_amt_share.py", "build_daily.py"]
 
 
 def update():

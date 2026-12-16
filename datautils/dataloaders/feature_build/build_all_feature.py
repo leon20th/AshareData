@@ -256,3 +256,8 @@ if __name__ == '__main__':
         build_news_features(force_rebuild=True)
     except Exception as exc:
         print(f'[news] 新闻特征更新跳过: {exc}')
+    try:
+        from AshareData.datautils.dataloaders.feature_build.event_features import build_event_features
+        build_event_features()
+    except Exception as exc:
+        print(f"[events] 事件特征更新跳过: {exc}")

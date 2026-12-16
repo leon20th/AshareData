@@ -14,7 +14,7 @@ except ImportError:
     lazy_pinyin = None
     pypinyin_pinyin = None
 
-from AshareData.paths import META_DIR, DAILY_KLINE_TS_DIR
+from AshareData.paths import META_DIR, DAILY_KLINE_TS_DIR, DAILY_KLINE_V2_DIR
 
 code_with_exchanges = json.load(open(f"{META_DIR}/code_with_exchanges.json", "r"))
 stock_code_to_name_map = json.load(open(f"{META_DIR}/stock_code_to_name.json", "r", encoding="utf-8"))
@@ -51,8 +51,58 @@ class StockSearchRecord:
         return f"{self.code}  {self.name}"
 
 
+def _local_name_sources():
+    return tuple(os.path.join(root, '_aux', 'meta_tickers.parquet')
+                 for root in (DAILY_KLINE_V2_DIR, DAILY_KLINE_TS_DIR))
+
+
+def _local_stock_names():
+    # Cache by file version so a daily metadata update is visible without restart.
+    versions = []
+    for path in _local_name_sources():
+        try:
+            stat = os.stat(path)
+            versions.append((path, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            continue
+    return _read_local_stock_names(tuple(versions))
+
+
+@lru_cache(maxsize=4)
+def _read_local_stock_names(versions):
+    import pandas as pd
+
+    names = {}
+    # Newer metadata wins; both sources are needed because TS excludes Beijing.
+    for path, _, _size in sorted(versions, key=lambda item: item[1]):
+        try:
+            frame = pd.read_parquet(path)
+            code_column = next((c for c in ('ts_code', 'thscode', 'code') if c in frame), None)
+            if code_column is None or 'name' not in frame:
+                continue
+            for raw_code, raw_name in frame[[code_column, 'name']].itertuples(index=False, name=None):
+                if pd.isna(raw_name):
+                    continue
+                name = str(raw_name).strip()
+                parts = str(raw_code).lower().split('.')
+                if len(parts) != 2 or not name or name.lower() in ('nan', 'none', 'null'):
+                    continue
+                exchange = next((p for p in parts if p in ('sh', 'sz', 'bj')), None)
+                bare = next((p for p in parts if p.isdigit() and len(p) == 6), None)
+                if exchange and bare and name != bare:
+                    names[bare] = (f'{exchange}.{bare}', name)
+        except (OSError, ValueError):
+            # Missing/broken optional metadata must not break the stock UI.
+            continue
+    return names
+
+
 def get_code_with_exchange(code):
-    return code_with_exchanges.get(code, None)
+    existing = code_with_exchanges.get(code)
+    if existing:
+        return existing
+    local = _local_stock_names().get(str(code))
+    return local[0] if local else None
 
 def get_code_list():
     return code_list
@@ -94,7 +144,10 @@ def extract_bare_stock_code(code: str | None) -> str:
 def stock_code_to_name(code: str) -> str | None:
     full_code = normalize_stock_code(code)
     name = stock_code_to_name_map.get(full_code)
-    return name
+    if name:
+        return name
+    local = _local_stock_names().get(extract_bare_stock_code(code))
+    return local[1] if local else None
 
 
 def stock_name_to_code(name: str) -> str | list | None:
@@ -125,7 +178,7 @@ def list_stock_search_records(allowed_codes: Iterable[str] | None = None) -> lis
             StockSearchRecord(
                 code=code,
                 bare_code=extract_bare_stock_code(code),
-                name=stock_code_to_name_map.get(code, code),
+                name=stock_code_to_name(code) or code,
                 pinyin="",
                 initials="",
                 pinyin_all=frozenset(),
