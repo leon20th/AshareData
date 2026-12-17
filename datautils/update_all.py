@@ -87,7 +87,8 @@ def plan_steps(daily='tushare'):
         ('cninfo', '公告·巨潮资讯（自动）', [PY, '-u', f'{D}/regime_scripts/scrap_cninfo.py']),
         ('sina_text', '公告·新浪 HTML 正文', [PY, '-u', f'{D}/regime_scripts/sina_daily.py']),
         ('fundamentals', '全市场基本面数据', [PY, '-u', f'{D}/market_fundamentals.py']),
-        ('daily_events', '新闻索引与公告事件预处理', [PY, '-u', f'{ROOT}/Lushan/data/daily_events.py']),
+        ('seat_aliases', '游资关联席位', [PY, '-u', '-m', 'AshareData.datautils.seat_aliases']),
+        ('daily_events', '新闻索引与公告事件预处理', [PY, '-u', f'{D}/daily_events.py']),
         ('text_emb', '新闻及公告正文向量', [PY, '-u', f'{D}/dataloaders/feature_build/build_text_emb.py']),
         ('feature', '特征构建 base_feature', [PY, '-u', f'{D}/dataloaders/feature_build/build_all_feature.py', '--daily-source', daily]),
     ]
@@ -147,13 +148,13 @@ def execute_steps(steps, run):
         chain(['m15'])
         for future in futures:
             future.result()
-    chain(['fundamentals', 'daily_events', 'text_emb', 'feature'])
+    chain(['fundamentals', 'seat_aliases', 'daily_events', 'text_emb', 'feature'])
 
 
 def main():
     ap = argparse.ArgumentParser(description='分组并行更新依赖数据（空库自动从 2020-01-01 起步）')
     ap.add_argument('--skip', default='',
-                    help='跳过步骤，逗号分隔: v2,limit,m15,notrade,cls,em724,kaipanla,dietingban,zhangtingban,longhu,cninfo,sina_text,fundamentals,daily_events,text_emb,feature')
+                    help='跳过步骤，逗号分隔: v2,limit,m15,notrade,cls,em724,kaipanla,dietingban,zhangtingban,longhu,cninfo,sina_text,fundamentals,seat_aliases,daily_events,text_emb,feature')
     ap.add_argument('--retry', type=int, default=2, help='每步失败重试次数（默认 2，即最多 3 次尝试）')
     ap.add_argument('--daily', default='tushare', choices=['tushare', 'mix'],
                     help='日K 来源管线：tushare（默认，收费源）/ mix（fuyao+baostock 免费源）')

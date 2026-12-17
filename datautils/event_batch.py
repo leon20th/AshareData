@@ -8,9 +8,9 @@ from pathlib import Path
 _lock = threading.Lock()
 
 
-def predict_batch(texts):
+def predict_batch(texts, *, cache_write=True):
     with _lock:
-        engine, events = infer(list(dict.fromkeys(texts)))
+        engine, events = infer(list(dict.fromkeys(texts)), cache_write=cache_write)
     return engine, [events[t].copy() for t in texts]
 
 
@@ -28,7 +28,7 @@ def _namespace():
     return hashlib.sha256(repr(stamps).encode()).digest()
 
 
-def infer(texts):
+def infer(texts, *, cache_write=True):
     from . import event_model as model
 
     fusion = model.VERSION + "-fusion"
@@ -38,9 +38,13 @@ def infer(texts):
         try:
             prefix = _namespace()
             keys = {t: hashlib.sha256(prefix + t.encode()).digest() for t in texts}
-            db = sqlite3.connect(model.OUT / "fusion_cache.sqlite", timeout=.5)
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS events(k BLOB PRIMARY KEY, value TEXT) WITHOUT ROWID")
+            path = model.OUT / "fusion_cache.sqlite"
+            if cache_write:
+                db = sqlite3.connect(path, timeout=.5)
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE IF NOT EXISTS events(k BLOB PRIMARY KEY, value TEXT) WITHOUT ROWID")
+            else:
+                db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.5)
             for t, key in keys.items():
                 hit = db.execute("SELECT value FROM events WHERE k=?", (key,)).fetchone()
                 if hit:
@@ -63,7 +67,7 @@ def infer(texts):
             engine = model._predict(rows, texts, True)
             return engine, dict(zip(texts, (r["event"] for r in rows)))
         events.update((t, r["event"]) for t, r in zip(missing, rows))
-        if db is not None and engine == fusion:
+        if cache_write and db is not None and engine == fusion:
             try:
                 with db:
                     db.executemany("INSERT OR IGNORE INTO events VALUES (?,?)",

@@ -79,7 +79,7 @@ def _impact_head():
         return None
 
 
-def classify(rows, *, semantic=False):
+def classify(rows, *, semantic=False, cache_write=True):
     if not rows:
         return
     texts = []
@@ -90,7 +90,7 @@ def classify(rows, *, semantic=False):
     if semantic:
         from .event_batch import predict_batch
 
-        engine, events = predict_batch(texts)
+        engine, events = predict_batch(texts, cache_write=cache_write)
         for row, event in zip(rows, events):
             row["event"] = event
         return engine
