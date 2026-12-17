@@ -1,4 +1,5 @@
 """Resume a text-only Sina backfill against the local CNINFO stock index."""
+import argparse
 import datetime
 import fcntl
 import json
@@ -32,6 +33,12 @@ def load_index(db):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--initial-rate", type=float, default=15)
+    parser.add_argument("--resume-index", action="store_true", help="继续已建立的历史索引，不重扫巨潮文件")
+    parser.add_argument("--start-offset", type=int, default=0, help="先续抓当前组，最后回查之前的失败项")
+    args = parser.parse_args()
+    sina.limiter = sina.AdaptiveRate(args.initial_rate)
     DEST.mkdir(exist_ok=True, parents=True)
     lock = (DEST / 'writer.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -46,11 +53,18 @@ def main():
     db = sqlite3.connect(target, timeout=30)
     db.executescript('pragma journal_mode=WAL; pragma synchronous=NORMAL;'
                      'create index if not exists by_stock on base(code,day);')
-    print(time.ctime(), 'Indexing local metadata; HTML only')
-    load_index(db)
+    print(time.ctime(), 'HTML only, initial limit', sina.limiter.rate)
+    if not args.resume_index:
+        load_index(db)
+    elif not db.execute("select 1 from base limit 1").fetchone():
+        raise SystemExit("No historical index to resume")
     print('Indexed', db.execute('select count(*),min(day),max(day) from base').fetchone())
     codes = [x[0] for x in db.execute('select distinct code from base order by code')]
-    for i in range(0, len(codes), 16):
+    offsets = list(range(0, len(codes), 16))
+    if args.start_offset not in offsets:
+        parser.error("start-offset must identify an existing 16-stock group")
+    offsets.sort(key=lambda i: i < args.start_offset)
+    for i in offsets:
         group = codes[i:i+16]
         print(time.ctime(), 'stock offset', i, '/', len(codes), group[0])
         jobs = []

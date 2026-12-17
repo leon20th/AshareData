@@ -84,10 +84,10 @@ def kdj_real(h, l, c, n=9, m1=3, m2=3):
         return k, d
     k[n - 1] = 50.0
     d[n - 1] = 50.0
-    for i in range(n, N):
-        hh = h[i - n + 1:i + 1].max()
-        ll = l[i - n + 1:i + 1].min()
-        rsv = (c[i] - ll) / (hh - ll) * 100 if hh != ll else 50.0
+    hh = np.lib.stride_tricks.sliding_window_view(h, n).max(axis=-1)[1:]
+    ll = np.lib.stride_tricks.sliding_window_view(l, n).min(axis=-1)[1:]
+    values = np.divide(c[n:] - ll, hh - ll, out=np.full(N-n, 0.5), where=hh != ll) * 100
+    for i, rsv in enumerate(values, n):
         k[i] = (m1 - 1) / m1 * k[i - 1] + 1 / m1 * rsv
         d[i] = (m2 - 1) / m2 * d[i - 1] + 1 / m2 * k[i]
     return k, d
@@ -292,8 +292,28 @@ def build_c1430_frame(df_full, raw_df, qfq_df, m15_df, lim_map, updown_df):
             last = fs[i]
         float_share[i] = last
 
-    m15_by_day = {d: g.sort_values('time') for d, g in
-                  m15_df.groupby(m15_df['date'].astype(str).str.replace('-', ''))}
+    # Sort once. Reduce contiguous days in equal-length batches, retaining the
+    # original per-day NumPy summation order and the partial-day acceptance rule.
+    bars = m15_df.loc[m15_df['time'] <= 1430].copy()
+    bars['_day'] = bars['date'].astype(str).str.replace('-', '')
+    bars.sort_values(['_day', 'time'], inplace=True)
+    by_day = {}
+    if len(bars):
+        dates = bars['_day'].to_numpy()
+        starts = np.r_[0, np.flatnonzero(dates[1:] != dates[:-1]) + 1]
+        sizes = np.diff(np.r_[starts, len(bars)])
+        ends = starts + sizes - 1
+        good = (sizes >= 12) & (bars.time.to_numpy()[ends] == 1430)
+        for width in np.unique(sizes[good]):
+            lo = starts[good & (sizes == width)]
+            ix = lo[:, None] + np.arange(width)
+            highs = np.nanmax(bars.high.to_numpy()[ix], axis=1)
+            lows = np.nanmin(bars.low.to_numpy()[ix], axis=1)
+            closes = bars.close.to_numpy()[lo + width - 1]
+            volume = np.nansum(bars.volume.to_numpy()[ix], axis=1)
+            amount = np.nansum(bars.amount.to_numpy()[ix], axis=1)
+            for start, h, l, close, vol, amt in zip(lo, highs, lows, closes, volume, amount):
+                by_day[dates[start]] = (slice(start, start + width), h, l, close, vol, amt)
     prev_by_tdi = ({int(r.trade_date_idx): r for r in updown_df.itertuples()}
                    if updown_df is not None else {})
     up_tdi = sorted(int(r.trade_date_idx) for r in updown_df.itertuples()
@@ -308,12 +328,11 @@ def build_c1430_frame(df_full, raw_df, qfq_df, m15_df, lim_map, updown_df):
     for i, d in enumerate(nd):
         if trade[i] <= 0 or not (vol_raw[i] > 0):
             continue                                   # 停牌：价格冻结无泄漏，原值保留
-        day = m15_by_day.get(d)
-        bar = pseudo_bar(day) if day is not None else None
+        bar = by_day.get(d)
         lim = lim_map.get(d)
         if bar is None or lim is None:
             continue                                   # m15 缺日：窗质量门整窗剔除，原值保留
-        o, h, l, c, v, a = bar
+        day_slice, h, l, c, v, a = bar
         valid[i] = True
         scale = qpre[i] / pre_raw[i] if pre_raw[i] > 0 else 1.0
         Pc[i], Ph[i], Pl[i] = c * scale, h * scale, l * scale
@@ -324,7 +343,7 @@ def build_c1430_frame(df_full, raw_df, qfq_df, m15_df, lim_map, updown_df):
         st = limit_state(c, lim)
         st_arr[i] = st
         if st != 0:
-            first, last_m, oc = limit_path(day, lim)
+            first, last_m, oc = limit_path(bars.iloc[day_slice], lim)
             tdi = int(df['trade_date_idx'].iloc[i])
             prev = prev_by_tdi.get(int(df['trade_date_idx'].iloc[i - 1])) if i > 0 else None
             streak = (int(prev.consecutive_days)

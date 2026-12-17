@@ -31,7 +31,12 @@ import bisect
 import json
 import os
 import queue
+import hashlib
 import random
+from pathlib import Path
+import pyarrow as pa
+import pyarrow.csv as csv_reader
+import pyarrow.compute as pc
 import re
 import sys
 import threading
@@ -235,6 +240,29 @@ def _bs_rows(code, fields, start, end, frequency='d', adjustflag='3', retries=3)
 
 # ==================== 更新器 ====================
 
+def _coverage(path):
+    """Count dates without materializing any of the price columns in Python."""
+    try:
+        dates = csv_reader.read_csv(
+            path, read_options=csv_reader.ReadOptions(use_threads=False),
+            convert_options=csv_reader.ConvertOptions(include_columns=['date'],
+                                                     column_types={'date': pa.string()}))['date']
+        counts = pc.value_counts(dates)
+        return set(pc.filter(counts.field('values'), pc.greater_equal(
+            counts.field('counts'), BARS_PER_DAY)).to_pylist())
+    except pa.ArrowInvalid:
+        counts = pd.read_csv(path, usecols=['date'], dtype={'date': str})['date'].value_counts()
+        return set(counts.index[counts >= BARS_PER_DAY])
+
+
+def _version(path):
+    try:
+        st = os.stat(path)
+        return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+    except FileNotFoundError:
+        return None
+
+
 class M15Updater:
     """共用 m15 更新器：新浪窗内补 / baostock 老段，缺口最小请求 + 源缺自动跳过。"""
 
@@ -248,6 +276,12 @@ class M15Updater:
         self.no_ref = []                    # 日线参照库缺文件的票（本轮跳过，末尾告警）
         self._meta_df = None
         self._tgt = None
+        self.calendar_id = hashlib.sha256(repr(_cal()).encode()).hexdigest()
+        self.plan_file = Path(M15_DIR, '_aux', f'complete_{daily_ref}.json')
+        try:
+            self.complete = json.loads(self.plan_file.read_bytes())
+        except (OSError, ValueError):
+            self.complete = {}
 
     # ------------------------------------------------------------------
     # 源缺跳过表
@@ -299,12 +333,7 @@ class M15Updater:
         cal = _cal()
         sina, bs_plan, failed = {}, [], []
         n_skipped = 0
-        for code in codes:
-            try:
-                plan = self._plan_m15(code, cal, self._end_of(code))
-            except Exception as e:
-                _fail('[m15]', code, e, failed)
-                continue
+        for code, plan in self._plans(codes, cal, failed):
             if plan is None:
                 if code in self.unavail and not self.force:
                     n_skipped += 1
@@ -314,6 +343,11 @@ class M15Updater:
                 sina[code] = sp
             if segs:
                 bs_plan.append((code, segs))
+        if not self.c1430 and not self.force:
+            self.plan_file.parent.mkdir(exist_ok=True, parents=True)
+            tmp = self.plan_file.with_suffix(f'.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(self.complete))
+            tmp.replace(self.plan_file)
         n_seg = sum(len(s) for _, s in bs_plan)
         if self.no_ref:
             logger.warning(f'[m15] {len(self.no_ref)} 只在日线参照库（{os.path.basename(self.ts_dir)}）无 CSV '
@@ -334,11 +368,26 @@ class M15Updater:
                     rows_by_code[c] = (f.result(), fm)
                 except Exception as e:
                     _fail('[m15]', c, e, failed)
+        receipts = {}
         for code, (rows, fm) in rows_by_code.items():
             if rows is None or rows.empty:
                 continue
+            path = os.path.join(M15_DIR, code+'.csv')
+            if self.c1430 and not self.force:
+                rows = rows[rows.date == self._target_date()].reset_index(drop=True)
+                if rows.empty:
+                    continue
+            before = _version(path) if self.c1430 else None
             if self._m15_upsert(code, rows, force_merge=fm):
                 written.add(code)
+                if self.c1430 and not fm and before and not self.force:
+                    receipts[code] = [before, _version(path)]
+        if receipts:
+            root = Path(M15_DIR, '_aux')
+            root.mkdir(parents=True, exist_ok=True)
+            tmp = root / f'append_{os.getpid()}.tmp'
+            tmp.write_text(json.dumps(receipts))
+            tmp.replace(root/'append_1430.json')
         t0, seg_i, today = time.time(), 0, pd.Timestamp.now().strftime('%Y-%m-%d')
         for i, (code, segs) in enumerate(bs_plan, 1):
             for start, end, seg_miss in segs:
@@ -420,6 +469,21 @@ class M15Updater:
 
     # ==================== 内部：m15（新浪补缺口 / baostock 老段） ====================
 
+    def _plans(self, codes, cal, failed):
+        # Initialize shared metadata before worker reads. Preserve source order.
+        self._meta()
+        self._target_date()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            work = [(code, pool.submit(self._plan_m15, code, cal, self._end_of(code)))
+                    for code in codes]
+            for code, future in work:
+                try:
+                    plan = future.result()
+                except Exception as exc:
+                    _fail('[m15]', code, exc, failed)
+                    continue
+                yield code, plan
+
     def _plan_m15(self, code, cal, end_td):
         """该票 m15 缺口计划 → (新浪计划, baostock 分段) / None（已齐）。
 
@@ -436,24 +500,45 @@ class M15Updater:
             # 缺口判定依赖日线参照库（volume>0 = 应有 bar）：缺参照就无法区分停牌日 → 不巡，末尾告警
             self.no_ref.append(code)
             return None
+        path = os.path.join(M15_DIR, f'{code}.csv')
+        if self.c1430 and not self.force:
+            # Intraday only needs today's snapshot. Historical repairs stay in
+            # the closing pass. Require the actual 14:30 slot, not a row count.
+            target = self._target_date()
+            if end_td < target or (self._start_of(code) or FLOOR) > target:
+                return None
+            slots = set()
+            for line in read_last_lines(path, n_lines=32):
+                fields = line.split(',', 2)
+                if fields[0] == target and len(fields) == 3:
+                    t = int(fields[1][8:12] if len(fields[1]) > 4 else fields[1])
+                    if t <= 1430:
+                        slots.add(t)
+            from AshareData.datautils.dataloaders.feature_build.c1430_features import PM_SLOTS
+            if slots == set(PM_SLOTS):
+                return None
+            # A contiguous prefix can be extended. An interior gap needs a
+            # merge even if the final 14:30 bar has not arrived yet.
+            merge = slots != set(PM_SLOTS[:len(slots)])
+            return (2 * BARS_PER_DAY, merge), []
+        token = [_version(dp), _version(path), self._start_of(code), end_td, BARS_PER_DAY,
+                 self.calendar_id]
+        cacheable = not self.c1430 and not self.force
+        if cacheable and self.complete.get(code) == token:
+            return None
         dd = pd.read_csv(dp, usecols=['date', 'volume'], dtype={'date': str})
         expect = set(dd.loc[pd.to_numeric(dd['volume'], errors='coerce') > 0, 'date'])
         if self.c1430:
             # 盘中 1430：今天日K源未入库但已在成交 ⇒ 视作应覆盖日（bar 截至 1430）
             expect.add(self._target_date())
-        path = os.path.join(M15_DIR, f'{code}.csv')
-        if os.path.exists(path):
-            _hv = pd.read_csv(path, usecols=['date'], dtype={'date': str})['date'].value_counts()
-            # 部分日=缺口（bar<BARS_PER_DAY）：盘中链只写到 14:30/14:45 的尾巴，
-            # 盘后再更新时补最后一根 15:00 bar（_m15_upsert 按 (date,time) 追加、幂等）。
-            have = {d for d, c in _hv.items() if int(c) >= BARS_PER_DAY}
-        else:
-            have = set()
+        have = _coverage(path) if os.path.exists(path) else set()
         lo = self._start_of(code) or (min(have) if have else FLOOR)
         i0 = bisect.bisect_left(cal, lo)
         i_end = bisect.bisect_left(cal, end_td)
         miss = [d for d in cal[i0:i_end + 1] if d in expect and d not in have]
         if not miss:
+            if cacheable:
+                self.complete[code] = token
             return None
         if not self.force and code in self.unavail:
             skip = self.unavail[code]

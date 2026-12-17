@@ -33,7 +33,7 @@
 
 产物: daily_kline_ts/{sh.600000.csv} 13 列（未复权原值）；m15 由共用模块 kline_scripts/m15/update_m15.py 维护（m15_kline_ts，两管线共用）
 辅助: daily_kline_ts/_aux/（meta_tickers / adj_factor+日志 / pe+日志 / prev_close）
-      pe.parquet schema: code, date(YYYYMMDD int32), pe, pe_ttm
+      pe.parquet schema: code, date(YYYYMMDD int32), pe, pe_ttm, pb, ps_ttm
 用法:
   python AshareData/datautils/kline_scripts/tushare/tushare_kline.py [--codes 600519,sz.000001] [--skip adj,pe]
   python AshareData/datautils/kline_scripts/tushare/tushare_kline.py --latest   # 只问库状态，不抓数据
@@ -283,7 +283,7 @@ def _ts_daily(ts_codes, start, end):
 
 def _ts_daily_basic(date):
     return _call(lambda: _pro().daily_basic(
-        trade_date=date, fields='ts_code,trade_date,turnover_rate,pe,pe_ttm'),
+        trade_date=date, fields='ts_code,trade_date,turnover_rate,pe,pe_ttm,pb,ps_ttm'),
         'daily_basic')
 
 
@@ -542,7 +542,7 @@ class TushareKline:
     def update_pe(self, codes=None):
         """市盈率（daily_basic 的 pe / pe_ttm）：按交易日缺口全市场抓取，落 _aux/pe.parquet。
 
-        独立 aux 表（schema: code, date, pe, pe_ttm），不进 13 列日K主表；已抓交易日记
+        独立 aux 表（schema: code, date, pe, pe_ttm, pb, ps_ttm），不进 13 列日K主表；已抓交易日记
         PE_LOG 增量锚。亏损股 pe/pe_ttm 为空（NaN）属正常口径；只有整日无返回才不记日志、
         下轮重试。
         """
@@ -565,7 +565,9 @@ class TushareKline:
                     'code': [_local(x) for x in r['ts_code']],
                     'date': pd.to_numeric(r['trade_date'], errors='coerce').astype('int32'),
                     'pe': pd.to_numeric(r['pe'], errors='coerce'),
-                    'pe_ttm': pd.to_numeric(r['pe_ttm'], errors='coerce')})
+                    'pe_ttm': pd.to_numeric(r['pe_ttm'], errors='coerce'),
+                    'pb': pd.to_numeric(r.get('pb'), errors='coerce'),
+                    'ps_ttm': pd.to_numeric(r.get('ps_ttm'), errors='coerce')})
             with lock:
                 cnt[0] += 1
                 _progress(cnt[0], len(todo), t0, '[pe]', f'新增 {n_rows[0]} 行', every=100)

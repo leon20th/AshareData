@@ -34,3 +34,13 @@ announcementId、财联社 id 或东财 code，来源分别为 ann、cls、em。
 每 400 token 切片，片段归一化后等权平均并重新归一化，股票日内按文档
 等权平均再归一化。无股票标签的新闻只保留文档向量。既有标题向量和基座
 输入维度保持不变。
+
+## 暂停每日向量更新
+
+向量目录存在 `pause_daily` 文件时，update_all 保留新浪正文抓取并跳过 text_emb。
+历史抓取结束后，在仓库根目录一次性运行以下命令，完成后自动退出。
+确认成功后删除该标记即可恢复每日增量。带 --watch 的 tmux 启动脚本会持续轮询。
+
+```bash
+PYTHONPATH=. .venv/bin/python -u AshareData/datautils/dataloaders/feature_build/build_text_emb.py --history
+```

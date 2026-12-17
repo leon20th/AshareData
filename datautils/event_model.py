@@ -1,4 +1,4 @@
-"""Read-only, local financial text classifier. Model files contain arrays, never pickle."""
+"""Local financial text classifier. Model files contain arrays, never pickle."""
 
 import re
 import threading
@@ -82,12 +82,23 @@ def _impact_head():
 def classify(rows, *, semantic=False):
     if not rows:
         return
-    model = load()
     texts = []
     for row in rows:
         title, body = row.get("title", ""), row.get("text", "")
         texts.append(body if title in body[:120] else title + " " + body[:220])
     texts = [" ".join(t.split())[:220] for t in texts]
+    if semantic:
+        from .event_batch import predict_batch
+
+        engine, events = predict_batch(texts)
+        for row, event in zip(rows, events):
+            row["event"] = event
+        return engine
+    return _predict(rows, texts, False)
+
+
+def _predict(rows, texts, semantic):
+    model = load()
     cats, tones = model.predict(texts)
     engine = VERSION + "-sparse"
     if semantic:
@@ -143,15 +154,27 @@ class SemanticHead:
             FIN_RETRIEVER_DIR, device=f"cuda:{index}", local_files_only=True
         ).half()
         self.cache = OrderedDict()
+        self.batch_size = 128
 
     def predict(self, texts):
         from scipy.special import softmax
 
         missing = list(dict.fromkeys(t for t in texts if t not in self.cache))
         if missing:
-            emb = self.encoder.encode(
-                missing, batch_size=48, normalize_embeddings=True, show_progress_bar=False
-            ).astype("float32")
+            import torch
+
+            while True:
+                try:
+                    emb = self.encoder.encode(
+                        missing, batch_size=self.batch_size, normalize_embeddings=True,
+                        show_progress_bar=False
+                    ).astype("float32")
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if self.batch_size <= 16:
+                        raise
+                    self.batch_size //= 2
+                torch.cuda.empty_cache()
             self.cache.update(zip(missing, emb @ self.weights.T + self.bias))
         logits = np.stack([self.cache[t] for t in texts])
         for t in texts:

@@ -12,8 +12,48 @@ tls=threading.local()
 lock=threading.Lock()
 next_at=0
 pause=threading.Event()
-rate=15
+class AdaptiveRate:
+    """Evaluate completed HTTP requests at batch boundaries, including listing pages."""
+    def __init__(self, initial=15):
+        self.rate = min(15., max(2., float(initial)))
+        self.stable = 0
+        self.requests = self.errors = 0
+
+    def record(self, error):
+        with lock:
+            self.requests += 1
+            self.errors += bool(error)
+
+    def finish_batch(self, healthy=True):
+        # The executor has joined, so there are no concurrent fetches here.
+        n, failures = self.requests, self.errors
+        self.requests = self.errors = 0
+        previous = self.rate
+        if n and failures > .03*n:
+            self.rate = max(2., previous*.75)
+            self.stable = 0
+        elif not healthy or failures > .005*n:
+            self.stable = 0
+        elif self.rate < 15:
+            self.stable += n
+            if self.stable >= 500:
+                self.rate = min(15., previous+1)
+                self.stable = 0
+        return dict(requests=n, request_errors=failures, limit=previous,
+                    next_limit=self.rate, stable_requests=self.stable)
+
+
+limiter = AdaptiveRate()
+
+
 def fetch(path):
+    result = _fetch(path)
+    if result[3] != 'paused':
+        limiter.record(result[3])
+    return result
+
+
+def _fetch(path):
     global next_at
     if not re.fullmatch(r'/corp/(?:go.php/vCB_AllBulletin/stockid/\d{6}\.phtml|view/vCB_AllBulletin(?:Detail)?\.php\?[a-zA-Z0-9_=&]+)',path):
         raise ValueError('Non-HTML announcement route')
@@ -22,7 +62,7 @@ def fetch(path):
         tls.s.headers['Accept-Encoding']='gzip'
     with lock:
         time.sleep(max(0,next_at-time.monotonic()))
-        next_at=time.monotonic()+1/rate
+        next_at=time.monotonic()+1/limiter.rate
     if pause.is_set():return '',0,0,'paused'
     start=time.monotonic()
     try:
@@ -94,7 +134,6 @@ def detail(job):
     return (aid,b,dt,err,len(x),gzip.compress(x.encode(),compresslevel=3,mtime=0)),[]
 
 def run(db,kind,jobs,d):
-    global rate
     rng=random.Random(20261216);rng.shuffle(jobs)
     start=time.monotonic();pos=0
     for workers,n in [(1,30),(2,50),(4,80),(8,120)]+[(8,300)]*((len(jobs)+299)//300):
@@ -115,10 +154,11 @@ def run(db,kind,jobs,d):
         stat=dict(stage=kind,workers=workers,batch=len(dur),done=pos,total=len(jobs),errors=errors,
                   seconds=round(sec,2),rate=round(len(dur)/sec,3),p95=round(sorted(dur)[int(.95*len(dur))],3),
                   bytes=size,elapsed=round(time.monotonic()-start,2),stamp=time.strftime('%FT%T'))
+        stopped = pause.is_set() or errors > len(dur)*.2
+        stat.update(limiter.finish_batch(not stopped and errors <= len(dur)*.03))
         print(json.dumps(stat),flush=True)
         with (d/'speed.jsonl').open('a') as f:print(json.dumps(stat),file=f)
-        if pause.is_set() or errors>len(dur)*.2:raise SystemExit('service unavailable; stopped')
-        if errors>len(dur)*.03:rate=max(2,rate*.75)
+        if stopped:raise SystemExit('service unavailable; stopped')
 
 def main():
     parser=argparse.ArgumentParser()

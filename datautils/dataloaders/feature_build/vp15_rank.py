@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import sys
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -120,6 +121,47 @@ def _intraday_panel(after_tdi: int) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=['date', 'code', 't', 'turn', 'pctChg', 'isST'])
 
 
+def _history(files):
+    """Numeric history shared by close and intraday. No intraday rows enter this cache."""
+    from pathlib import Path
+    from AshareData.datautils.dataloaders.feature_build import build_cache
+    path = Path(BUILT_DATA_DIR, '.daily/vp15_panel.npz')
+    token = build_cache.snapshot([__file__, *files]) + str(NEW_DAYS)
+    calendar = np.asarray(a_open.trade_date_list)
+    if path.is_file():
+        try:
+            with np.load(path, allow_pickle=False) as cached:
+                if cached['token'].item() == token and np.array_equal(calendar, cached['calendar']):
+                    return tuple(cached[k] for k in ('codes','offsets','t','r','turn','zero'))
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+            pass
+    K = (pl.scan_csv(files, schema_overrides={'date': pl.Utf8, 'code': pl.Utf8},
+                     extra_columns='ignore')
+         .select(['date', 'code', 'turn', 'pctChg', 'isST'])
+         .collect().to_pandas())
+    K['code'] = K.code.str[-6:]
+    K['t'] = K.date.str.replace('-', '').map({d:i for i,d in enumerate(calendar)})
+    K = K.dropna(subset=['t']).drop_duplicates(['code', 't'])
+    K = K.sort_values(['code', 't']).reset_index(drop=True)
+    counts = K.groupby('code', sort=False).size()
+    codes = counts.index.to_numpy(str)
+    offsets = np.r_[0, counts.to_numpy().cumsum()]
+    t = K.t.to_numpy(np.int64)
+    r = pd.to_numeric(K.pctChg, errors='coerce').fillna(0.).to_numpy(np.float64) / 100.
+    turn = pd.to_numeric(K.turn, errors='coerce').fillna(0.).to_numpy(np.float64)
+    zero = (K.isST.fillna(0) > 0).to_numpy(copy=True)
+    for start,end in zip(offsets[:-1], offsets[1:]):
+        zero[start:min(start+NEW_DAYS,end)] = True
+        for j in np.flatnonzero(np.diff(t[start:end]) > 30) + start + 1:
+            zero[j:min(j+5,end)] = True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp.npz')
+    np.savez(tmp, token=token, calendar=calendar, codes=codes, offsets=offsets,
+             t=t, r=r, turn=turn, zero=zero)
+    os.replace(tmp, path)
+    return codes, offsets, t, r, turn, zero
+
+
 def build(intraday: bool = False) -> pd.DataFrame:
     """全量重算 vp15 排名面板。intraday=True = 盘中 14:30 口径（2026-12-14 适配）：
     日线面板尾部拼 kline_1430 尾行（今日 14:30 行情），产物→vp15_rank_1430.parquet
@@ -128,55 +170,41 @@ def build(intraday: bool = False) -> pd.DataFrame:
     files = sorted(glob.glob(f'{KL_DIR}/*.csv'))
     pre = {os.path.basename(f).split('.')[1]: os.path.basename(f).split('.')[0] + '.'
            for f in files}
-    K = (pl.scan_csv(files, schema_overrides={'date': pl.Utf8, 'code': pl.Utf8},
-                     extra_columns='ignore')
-         .select(['date', 'code', 'turn', 'pctChg', 'isST'])
-         .collect().to_pandas())
-    K['date'] = K.date.str.replace('-', '')
-    K['code'] = K.code.str[-6:]
-    K['t'] = K.date.map({d: i for i, d in enumerate(a_open.trade_date_list)})
+    codes, offsets, t, returns, turnover, zero = _history(files)
+    first, last = int(t.min()), int(t.max())
+    additions = {}
     if intraday:
-        extra = _intraday_panel(int(K.t.dropna().max()))
-        extra = extra[extra.code.isin(pre)]      # 无日线史/无前缀映射的票不掺
-        if extra.empty:                          # 非盘中窗口/链未产今日行 → 不重写旧表
+        extra = _intraday_panel(last)
+        extra = extra[extra.code.isin(codes)].drop_duplicates(['code', 't'])
+        if extra.empty:
             print('[vp15-1430] kline_1430 无新于日线的行，跳过')
             return pd.DataFrame()
-        K = pd.concat([K, extra], ignore_index=True)
-    K = K.dropna(subset=['t']).drop_duplicates(['code', 't'])
-    K['t'] = K.t.astype(int)
-    K['full'] = K.code.map(pre) + K.code
-    K['r'] = pd.to_numeric(K.pctChg, errors='coerce').fillna(0.0) / 100.0
-    K['turn'] = pd.to_numeric(K.turn, errors='coerce').fillna(0.0)
-
-    # ---------- 2) is_new / is_st → 0 ----------
-    K = K.sort_values(['code', 't']).reset_index(drop=True)
-    st = K.isST.fillna(0) > 0
-    seq = K.groupby('code').cumcount()
-    gap = K.groupby('code').t.diff()
-    rid = (gap > 30).groupby(K.code).cumsum()
-    pos2 = K.groupby([K.code, rid]).cumcount()
-    K['zero'] = (st.to_numpy() | (seq < NEW_DAYS).to_numpy()
-                 | ((rid > 0) & (pos2 < 5)).to_numpy())
-
-    # ---------- 3) 逐股：ZigZag 笔 + 段基点分段积分 ----------
-    codes = np.sort(K.code.unique())
-    cpos = {c: i for i, c in enumerate(codes)}
-    ts = np.arange(int(K.t.min()), int(K.t.max()) + 1)
-    tpos = {t: i for i, t in enumerate(ts)}
+        last = int(extra.t.max())
+        for code, group in extra.sort_values('t').groupby('code'):
+            additions[code] = group.fillna(0.)
+    ts = np.arange(first, last+1)
     NET = np.zeros((len(ts), len(codes)), np.float32)      # 龙头度 = Σ∫上−Σ∫下
     UP = np.zeros_like(NET)                                # Σ∫上
     DN = np.zeros_like(NET)                                # Σ∫下（正=跌幅）
     P = np.zeros((len(ts), len(codes)), bool)
     Z = np.zeros_like(P)
-    K['ri'] = K.t.map(tpos).to_numpy(int)
-    K['ci'] = K.code.map(cpos).to_numpy(int)
-
-    for code, g in K.groupby('code', sort=False):
-        g = g.sort_values('t')
-        ri = g.ri.to_numpy(int)
-        ci = int(g.ci.iloc[0])
-        G = np.cumprod(1.0 + g.r.to_numpy(np.float64))     # 价格指数（连乘真实 K 线）
-        T10 = _roll(g.turn.to_numpy(np.float64), WT)       # 10 日累计换手
+    # Recompute pivots: a new extreme can move the previous turning point.
+    for ci, code in enumerate(codes):
+        sl = slice(offsets[ci], offsets[ci+1])
+        days, r, turn, z = t[sl], returns[sl], turnover[sl], zero[sl]
+        if code in additions:
+            extra = additions[code]
+            n = len(days)
+            days = np.r_[days, extra.t.to_numpy(np.int64)]
+            turn = np.r_[turn, extra.turn.to_numpy(np.float64)]
+            r = np.r_[r, extra.pctChg.to_numpy(np.float64)/100.]
+            flags = (extra.isST > 0).to_numpy(copy=True)
+            for i in range(n, len(days)):
+                flags[i-n] |= i < NEW_DAYS or bool((np.diff(days[max(0,i-5):i+1]) > 30).any())
+            z = np.r_[z, flags]
+        ri = days - first
+        G = np.cumprod(1.0 + r)
+        T10 = _roll(turn, WT)
         piv = _zigzag(G, ZT)                               # 笔（转折点）
         base, sign = _seg_base(G, piv)                     # 基点=段起点（段内固定）
         d = (G / base - 1.0) * T10                         # 每日贡献（上行正/下行负）
@@ -186,7 +214,7 @@ def build(intraday: bool = False) -> pd.DataFrame:
         UP[ri, ci] = _roll(up_c, W)
         DN[ri, ci] = _roll(dn_c, W)
         P[ri, ci] = True
-        Z[ri, ci] = g.zero.to_numpy(bool)
+        Z[ri, ci] = z
     NET[Z | ~P] = 0.0
     UP[Z | ~P] = 0.0
     DN[Z | ~P] = 0.0
@@ -203,19 +231,23 @@ def build(intraday: bool = False) -> pd.DataFrame:
         R[i, idx] = (len(idx) - ranks + 1) / len(idx)
 
     # ---------- 5) 产物 ----------
-    ri_all = K.ri.to_numpy(int)
-    ci_all = K.ci.to_numpy(int)
+    ids = np.array([stock_utils.get_code_idx(pre[c] + c) for c in codes], dtype=np.int64)
+    order = np.argsort(ids, kind='stable')
+    ri_all, ci_all = np.nonzero(P[:, order])
+    ci_all = order[ci_all]
     out = pd.DataFrame({
-        'date': K.date, 'code': K.code,
-        'trade_date_idx': K.t.astype('int64'),
-        'code_idx': K.code.map(lambda c: int(stock_utils.get_code_idx(pre[c] + c))).astype('int64'),
+        'date': np.asarray(a_open.trade_date_list, dtype=object)[ts[ri_all]],
+        'code': codes.astype(object)[ci_all],
+        'trade_date_idx': ts[ri_all], 'code_idx': ids[ci_all],
         'vp15_score': NET[ri_all, ci_all].astype(np.float32),
         'vp15_rank': R[ri_all, ci_all].astype(np.float32),
         'vp15_up': UP[ri_all, ci_all].astype(np.float32),
         'vp15_down': DN[ri_all, ci_all].astype(np.float32),
-    }).sort_values(['trade_date_idx', 'code_idx']).reset_index(drop=True)
+    })
     if intraday:
-        out.to_parquet(OUT_PQ_1430, index=False)
+        tmp = f'{OUT_PQ_1430}.{os.getpid()}.tmp'
+        out.to_parquet(tmp, index=False)
+        os.replace(tmp, OUT_PQ_1430)
         print(f'[vp15-1430] {len(out):,} 行 → vp15_rank_1430.parquet'
               f'（今日行=14:30 快照，最新 {out.date.max()}）')
         return out

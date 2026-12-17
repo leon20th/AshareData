@@ -488,6 +488,8 @@ def save_stock(code, rows):
         if k not in merged:
             merged[k] = s
             n_new += 1
+    if not n_new and len(old) == len(merged) and os.path.isfile(f):
+        return 0, len(old)
     tmp = f + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
         json.dump(list(merged.values()), fh, ensure_ascii=False)

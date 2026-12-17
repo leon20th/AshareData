@@ -26,6 +26,8 @@ def isNew(date_idx):
     return flags.tolist()
 
 def calculate_moving_average(data, window):
+    if len(data) < window:
+        return np.full(data.shape, np.nan)
     cumsum = np.cumsum(data, axis=0)
     cumsum[window:] = cumsum[window:] - cumsum[:-window]
     result = cumsum[window - 1:] / window
@@ -35,6 +37,9 @@ def calculate_moving_average(data, window):
 def calculate_macd(data, short_window=12, long_window=26, signal_window=9):
     def ema(arr, span):
         alpha = 2 / (span + 1)
+        if arr.ndim == 2 and arr.shape[1] == 1:
+            from .c1430_features import ema_real
+            return ema_real(arr[:, 0], span)[:, None]
         out = np.empty_like(arr, dtype=float)
         out[0] = arr[0]
         for i in range(1, len(arr)):
@@ -48,6 +53,13 @@ def calculate_macd(data, short_window=12, long_window=26, signal_window=9):
     return macd_line, signal_line, histogram
 
 def calculate_rsi(data, window=14):
+    if len(data) <= window:
+        return np.full(data.shape, np.nan)
+    if data.ndim == 2 and data.shape[1] == 1:
+        from .c1430_features import wilder_real
+        gain, loss, _, _ = wilder_real(data[:, 0], window)
+        rs = gain / np.where(loss == 0, 1e-10, loss)
+        return (100 - 100 / (1 + rs))[:, None]
     delta = np.diff(data, axis=0)
     gain = np.where(delta > 0, delta, 0)
     loss = np.where(delta < 0, -delta, 0)
@@ -68,7 +80,9 @@ def calculate_rsi(data, window=14):
 def calculate_bollinger_bands(data, window=20, num_std_dev=2):
     middle = calculate_moving_average(data, window)
     pad = np.full((window - 1,) + data.shape[1:], np.nan)
-    std = np.array([np.std(data[i:i+window], axis=0) for i in range(len(data) - window + 1)])
+    if len(data) < window:
+        return middle.copy(), middle, middle.copy()
+    std = np.std(np.lib.stride_tricks.sliding_window_view(data, window, axis=0), axis=-1)
     std = np.concatenate([pad, std], axis=0)
     upper = middle + num_std_dev * std
     lower = middle - num_std_dev * std
@@ -76,18 +90,6 @@ def calculate_bollinger_bands(data, window=20, num_std_dev=2):
 
 def calculate_kdj(high, low, close, n=9, m1=3, m2=3):
     # high/low/close: (N, 1)
-    N = len(close)
-    rsv = np.full((N, 1), np.nan)
-    for i in range(n - 1, N):
-        hh = np.max(high[i - n + 1:i + 1])
-        ll = np.min(low[i - n + 1:i + 1])
-        rsv[i, 0] = (close[i, 0] - ll) / (hh - ll) * 100 if hh != ll else 50
-    k = np.full((N, 1), np.nan)
-    d = np.full((N, 1), np.nan)
-    k[n - 1] = 50
-    d[n - 1] = 50
-    for i in range(n, N):
-        k[i] = (m1 - 1) / m1 * k[i - 1] + 1 / m1 * rsv[i]
-        d[i] = (m2 - 1) / m2 * d[i - 1] + 1 / m2 * k[i]
-    j = 3 * k - 2 * d
-    return k, d, j
+    from .c1430_features import kdj_real
+    k, d = kdj_real(high[:, 0], low[:, 0], close[:, 0], n, m1, m2)
+    return k[:, None], d[:, None], (3 * k - 2 * d)[:, None]

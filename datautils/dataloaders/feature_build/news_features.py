@@ -15,6 +15,8 @@
 # 注（2026-10-06 消融）：另试过 nw_pre/nw_mid（盘前/盘中拆分，seed 不稳）、
 #   nw_rel/nw_burst（相对热度/突增，负向）→ 均未入列，仅保留以上 8 列。
 import json
+from pathlib import Path
+from AshareData.datautils.dataloaders.feature_build import build_cache as cache
 import os
 from bisect import bisect_left
 from collections import defaultdict
@@ -75,33 +77,56 @@ def _iter_news(start: str, end: str):
             day = fn[:10].replace('-', '')
             if not (start <= day <= end):
                 continue
+            yield from _news_file(src, Path(folder, fn))
+
+
+def _news_file(src, path):
+    with path.open(encoding='utf-8') as f:
+        items = json.load(f)
+    if not isinstance(items, list):
+        raise ValueError(f'Invalid news list: {path}')
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if src == 'em':
+            st = it.get('showTime') or ''
             try:
-                items = json.load(open(f'{folder}/{fn}', encoding='utf-8'))
-            except (ValueError, OSError):
+                ts = datetime.strptime(st, '%Y-%m-%d %H:%M:%S')
+            except ValueError:
                 continue
-            if not isinstance(items, list):
+            codes, subs = _em_codes(it), ()
+            text = ((it.get('title') or '') + ' ' + (it.get('summary') or '')).strip()
+        else:
+            try:
+                ts = datetime.fromtimestamp(int(it.get('ctime')), tz=_TZ_CN).replace(tzinfo=None)
+            except (TypeError, ValueError, OSError):
                 continue
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                if src == 'em':
-                    st = it.get('showTime') or ''
-                    try:
-                        ts = datetime.strptime(st, '%Y-%m-%d %H:%M:%S')
-                    except ValueError:
-                        continue
-                    codes, subs = _em_codes(it), ()
-                    text = ((it.get('title') or '') + ' ' + (it.get('summary') or '')).strip()
-                else:
-                    try:
-                        ts = datetime.fromtimestamp(int(it.get('ctime')), tz=_TZ_CN).replace(tzinfo=None)
-                    except (TypeError, ValueError, OSError):
-                        continue
-                    codes = _cls_codes(it)
-                    subs = tuple(it.get('subjects') or [])
-                    text = ((it.get('title') or '') + ' ' + (it.get('content') or '')).strip()
-                if codes or subs:
-                    yield ts, codes, src, subs, text
+            codes = _cls_codes(it)
+            subs = tuple(it.get('subjects') or [])
+            text = ((it.get('title') or '') + ' ' + (it.get('content') or '')).strip()
+        if codes or subs:
+            yield ts, codes, src, subs, text
+
+
+def _stat_rows(start, end):
+    """Keep only the fields consumed by the counters. Resolve themes and closes anew."""
+    folder = Path(BUILT_DATA_DIR, '.daily/news_rows')
+    for src, root in (('em', EM_DIR), ('cls', CLS_DIR)):
+        for path in sorted(Path(root).glob('[0-9][0-9][0-9][0-9]*.json')):
+            if not start <= path.name[:10].replace('-', '') <= end:
+                continue
+            dest = folder / src / path.name
+            token = [cache.stamp(__file__), str(path), cache.stamp(path)]
+            prior = cache.load(dest)
+            if prior.get('token') != token:
+                rows = [[ts.isoformat(), codes, subs]
+                        for ts, codes, _, subs, _ in _news_file(src, path)]
+                cache.save(dest, dict(token=token, rows=rows))
+            else:
+                rows = prior['rows']
+            for ts, codes, subs in rows:
+                yield datetime.fromisoformat(ts), codes, src, subs
+
 
 
 _THEME_NAMES: set | None = None
@@ -172,7 +197,10 @@ def build_news_features(force_rebuild: bool = False, start: str = '20200101',
     acc: dict[tuple[str, str], list] = defaultdict(lambda: [0, 0, 0, np.inf])
     subj_heat: dict[tuple[str, str], int] = defaultdict(int)     # (date, 题材名) → 当日被提及条数
     n_item = 0
-    for ts, codes, src, subs, _text in _iter_news(start, end):
+    global _THEME_NAMES
+    _THEME_NAMES = None
+    _NAME_HITS.clear()
+    for ts, codes, src, subs in _stat_rows(start, end):
         i = bisect_left(close, ts)
         if i >= len(close):
             continue
@@ -202,10 +230,10 @@ def build_news_features(force_rebuild: bool = False, start: str = '20200101',
     for _, idx in df.groupby('code', sort=False).indices.items():
         idx = np.sort(idx)
         t, c = df.tdi.values[idx], df.cnt.values[idx]
-        for j in range(len(idx)):
-            lo3 = np.searchsorted(t, t[j] - 2, side='left')
-            sum3[idx[j]] = c[lo3:j + 1].sum()
-            nov[idx[j]] = 1.0 if j == 0 or (t[j] - t[j - 1]) > 5 else 0.0
+        lo3 = np.searchsorted(t, t - 2, side='left')
+        prefix = np.r_[0, np.cumsum(c)]
+        sum3[idx] = prefix[1:] - prefix[lo3]
+        nov[idx[1:]] = np.diff(t) > 5
     df['sum3'], df['nov'] = sum3, nov
 
     # ---- 题材热度（KPL 题材 × CLS subjects）

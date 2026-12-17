@@ -31,6 +31,9 @@
 from __future__ import annotations
 
 import bisect
+import hashlib
+from pathlib import Path
+from AshareData.datautils.dataloaders.feature_build import build_cache as cache
 import glob
 import json
 import os
@@ -88,6 +91,8 @@ def scan_zero_anchors(limit_files: int = 0) -> tuple[np.ndarray, np.ndarray]:
     ci_map = {c.split('.')[-1]: i for i, c in enumerate(get_code_list())}
     td = get_trade_date_list()
     keys, titles = [], []
+    cal_id = hashlib.sha256(repr(td).encode()).hexdigest()
+    folder = Path(ANN_DIR, '.anchors')
     files = sorted(glob.glob(f'{STOCK_DIR}/*.json'))
     if limit_files > 0:
         files = files[:limit_files]
@@ -97,6 +102,19 @@ def scan_zero_anchors(limit_files: int = 0) -> tuple[np.ndarray, np.ndarray]:
         if ci is None:
             n_skip += 1
             continue
+        dest = folder / Path(f).name
+        token = [cache.stamp(__file__), f, cache.stamp(f), ci, cal_id]
+        old = cache.load(dest)
+        if old.get('token') == token:
+            keys.extend(old['keys'])
+            titles.extend(old['titles'])
+            n_all += old['counts'][0]
+            n_timed += old['counts'][1]
+            n_bad += old['counts'][2]
+            n_empty += old['counts'][3]
+            continue
+        begin = len(keys)
+        before = (n_all, n_timed, n_bad, n_empty)
         with open(f, encoding='utf-8') as fh:
             rows = json.load(fh)
         for r in rows:
@@ -119,6 +137,8 @@ def scan_zero_anchors(limit_files: int = 0) -> tuple[np.ndarray, np.ndarray]:
                 continue
             keys.append(k * KEY_MUL + ci)
             titles.append(t)
+        counts = [a-b for a,b in zip((n_all, n_timed, n_bad, n_empty), before)]
+        cache.save(dest, dict(token=token, keys=keys[begin:], titles=titles[begin:], counts=counts))
     log(f'扫描 {len(files)} 个文件：条目 {n_all:,d} 保留 {len(keys):,d} '
         f'剔除(带时刻) {n_timed:,d} 空标题 {n_empty:,d} 越界 {n_bad} 代码不在网格 {n_skip}')
     return np.asarray(keys, np.int64), np.asarray(titles, object)
@@ -135,9 +155,10 @@ def _title_index() -> dict:
         return {ln.rstrip('\n'): i for i, ln in enumerate(f)}
 
 
-def build_title_emb(titles: np.ndarray, batch: int = 512) -> dict:
+def build_title_emb(titles: np.ndarray, batch: int = 512, have=None) -> dict:
     """只对新标题编码 → 追加缓存；返回 {title: 行号}。"""
-    have = _title_index()
+    if have is None:
+        have = _title_index()
     todo = sorted({t for t in titles.tolist() if t not in have})
     if not todo:
         return have
@@ -166,7 +187,8 @@ def build_title_emb(titles: np.ndarray, batch: int = 512) -> dict:
         f.write('\n'.join(todo) + '\n')
     log(f'新编码标题 {len(todo):,d}（{dev} {time.time() - t0:.0f}s）'
         f' → 缓存共 {old_n + len(todo):,d} 行')
-    return _title_index()
+    have.update((title, old_n+i) for i, title in enumerate(todo))
+    return have
 
 
 # --------------------------------------------------------------------------- #
@@ -203,9 +225,8 @@ def build_cell_table(t2i: dict, keys: np.ndarray, titles: np.ndarray,
         cnt = per_cell[a:b]
         off = np.zeros(b - a, np.int64)
         np.cumsum(cnt[:-1], out=off[1:])
-        rows = np.concatenate([np.arange(starts[i], starts[i] + per_cell[i])
-                               for i in range(a, b)])
-        g = E[trow[rows]].astype(np.float32)
+        # Rows of adjacent cells are contiguous after the stable key sort.
+        g = E[trow[starts[a]:starts[b-1] + per_cell[b-1]]].astype(np.float32)
         mu_c = np.add.reduceat(g, off, axis=0) / cnt[:, None]
         colsum += mu_c.sum(0, dtype=np.float64)
         colsq += (mu_c.astype(np.float64) ** 2).sum(0)
@@ -267,8 +288,9 @@ def update(limit_files: int = 0, force: bool = False) -> int:
     if not len(keys):
         log('无归零条目')
         return 0
-    n0 = len(_title_index())
-    t2i = build_title_emb(titles)
+    have = _title_index()
+    n0 = len(have)
+    t2i = build_title_emb(titles, have=have)
     n_new = len(t2i) - n0
     if limit_files > 0:
         # 冒烟：产物写 .smoke 后缀，绝不覆盖正式表

@@ -216,7 +216,7 @@ def _load_anchor(code):
     return old_df, None
 
 
-def build_merged_feature(code, rebuild=False):
+def build_merged_feature(code, rebuild=False, *, frames=None):
     """合并 daily + m15 为单个 DataFrame，每天一行，m15 flatten 到列。支持增量更新。
 
     返回 (df, force_full)：df=None 无数据；force_full=True 表示该票历史需全页重写
@@ -227,7 +227,7 @@ def build_merged_feature(code, rebuild=False):
     old_df, pq_max_date = (None, None) if rebuild else _load_anchor(code)
 
     # 读取全量 kline，feature 函数根据 pq_max_date 内部算窗口
-    daily_raw = read_kline('daily', code)
+    daily_raw = frames[0] if frames is not None else read_kline('daily', code)
     if daily_raw.empty:
         return old_df, bool(rebuild)
     force = bool(rebuild)
@@ -286,7 +286,7 @@ def build_merged_feature(code, rebuild=False):
 
     daily = build_daily_kline_feature(code, daily_raw, latest_date=pq_max_date)
 
-    m15 = read_kline('m15', code)
+    m15 = frames[1] if frames is not None else read_kline('m15', code)
     if not m15.empty:
         m15 = _fill_suspended_m15(m15, daily_raw)      # 停牌日补平盘 bar（老口径）
         m15 = build_m15_kline_feature(code, m15, latest_date=pq_max_date)

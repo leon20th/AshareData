@@ -30,6 +30,7 @@ import glob
 import json
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -167,7 +168,7 @@ def _stored_tdis(kline_dir, code):
 
 
 # ---------------- 键表（updown 按 key upsert；market 从 store 重聚，全覆盖幂等） ----------------
-def write_key_rows(name, df_new, cols):
+def write_key_rows(name, df_new, cols, replace_codes=None):
     """loader_tables.save_key_table 同契约；按 key 精确 upsert（未出现 key 保留）。"""
     d = os.path.join(ROOT, name)
     os.makedirs(d, exist_ok=True)
@@ -182,7 +183,8 @@ def write_key_rows(name, df_new, cols):
     if os.path.exists(kp):
         ok = np.load(kp)
         ov = np.load(vp)
-        keep = ~np.isin(ok, new_keys)
+        keep = (~np.isin(ok % 100000, replace_codes) if replace_codes is not None
+                else ~np.isin(ok, new_keys))
         ok, ov = ok[keep], ov[keep]
     else:
         ok = np.zeros(0, np.int64)
@@ -205,7 +207,7 @@ def write_key_rows(name, df_new, cols):
     return int(len(keys))
 
 
-def _market_from_store(tdi_min):
+def _market_from_store(tdi_min, fresh=None):
     """market_c1430 行（tdi >= tdi_min）从 kline_1430 相关页 + updown_c1430 键重聚。
 
     store 即真相：各票页行数不齐/新旧混杂都得到全截面覆盖；按 tdi upsert 幂等。
@@ -227,22 +229,27 @@ def _market_from_store(tdi_min):
         pdir = os.path.join(KLINE1430_DIR, name)
         if not os.path.isdir(pdir):
             continue
-        parts = sorted(glob.glob(os.path.join(pdir, 'part_*.npy')))
-        if not parts:
-            continue
-        # 回补历史可能越过尾页；各票上市日期不同，不能只取每票最后一页，
-        # 否则较早日期的市场统计只剩短历史股票，覆盖掉原有完整截面。
-        selected = []
-        for part in reversed(parts):
-            page = np.load(part, mmap_mode='r')
-            if not len(page):
+        # Worker returned the same four float32 columns that went to disk.
+        # Use the store for every unchanged stock to retain complete cross sections.
+        if fresh is not None and name in fresh:
+            a = fresh[name]
+        else:
+            parts = sorted(glob.glob(os.path.join(pdir, 'part_*.npy')))
+            if not parts:
                 continue
-            if page[-1, pi] < tdi_min:
-                break
-            selected.append(page[page[:, pi] >= tdi_min][:, [pi, pc, pp, pa]])
-        if not selected:
-            continue
-        a = np.concatenate(selected)
+            # 回补历史可能越过尾页；各票上市日期不同，不能只取每票最后一页，
+            # 否则较早日期的市场统计只剩短历史股票，覆盖掉原有完整截面。
+            selected = []
+            for part in reversed(parts):
+                page = np.load(part, mmap_mode='r')
+                if not len(page):
+                    continue
+                if page[-1, pi] < tdi_min:
+                    break
+                selected.append(page[page[:, pi] >= tdi_min][:, [pi, pc, pp, pa]])
+            if not selected:
+                continue
+            a = np.concatenate(selected)
         t = a[:, 0].astype(np.int64)
         m = t >= tdi_min
         if not m.any():
@@ -274,13 +281,13 @@ def _market_from_store(tdi_min):
                                            MARKET_SUB_COLUMNS)}
 
 
-def finish_key_tables(ud_rows, tdi_min):
+def finish_key_tables(ud_rows, tdi_min, replace_codes=None, fresh=None):
     """键表收尾：updown_c1430 upsert + market_c1430 重聚（tdi >= tdi_min）。"""
     out = {}
-    if ud_rows:
+    if ud_rows or replace_codes is not None:
         out['updown_c1430'] = write_key_rows(
-            'updown_c1430', pd.DataFrame(ud_rows), UPDOWN_SUB_COLUMNS)
-    out.update(_market_from_store(int(tdi_min)))
+            'updown_c1430', pd.DataFrame(ud_rows), UPDOWN_SUB_COLUMNS, replace_codes)
+    out.update(_market_from_store(int(tdi_min), fresh))
     return out
 
 
@@ -298,7 +305,7 @@ def _c1430_frame(code, df_full, raw_df, qfq_df, m15_df, lim_up=None):
                              lim_map, lim_up[1])
 
 
-def c1430_sync_code(code, df_full, lim_up=None, rebuild=False):
+def c1430_sync_code(code, df_full, lim_up=None, rebuild=False, *, frames=None, fresh=None):
     """日更钩子：df_full（build_merged_feature 产物）→ kline_1430 尾页 + 新日键行。
 
     t0 = 该票 kline_1430 已存尾行 tdi（先读后写）；与已写入 kline 的 df 同步，
@@ -309,11 +316,17 @@ def c1430_sync_code(code, df_full, lim_up=None, rebuild=False):
     new_tdi = int(df_full['trade_date_idx'].max())
     t0 = min(t0, new_tdi)
     raw_df = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
-    qfq_df = read_kline('daily', code)
-    m15_df = read_kline('m15', code)
+    if frames is None:
+        qfq_df, m15_df = read_kline('daily', code), read_kline('m15', code)
+    else:
+        qfq_df, m15_df = frames
+        t0 = 0  # daily replacement includes historical corrections and vanished limits
     df_1430, ud_df, valid, st_arr = _c1430_frame(
         code, df_full, raw_df, qfq_df, m15_df, lim_up)
     write_code_pages(KLINE1430_DIR, code, df_1430, rebuild)
+    if fresh is not None:
+        fields = ['trade_date_idx', 'code_idx', 'pctChg', 'amount']
+        fresh[code] = df_1430[fields].to_numpy(dtype=np.float32)
     ud = [r for r in (ud_df.to_dict('records') if len(ud_df) else [])
           if int(r['trade_date_idx']) >= t0]
     return ud, t0
@@ -334,27 +347,31 @@ def _load_1430_hist(code):
     return df
 
 
-def c1430_today_code(code, today8, lim_up=None):
+def c1430_today_code(code, today8, lim_up=None, stock=None, receipt=None, fresh=None):
     """盘中入口：今天临时行（伪日K）→ 双尾页 + 今天键行。返回 (ud_rows, t0)。
 
     m15 今天不足 12 根（≤1430）⇒ 返回 ([], -1)（今日无法产 1430 行，跳过该票）。
     """
-    raw_all = pd.read_csv(f'{DAILY_KLINE_TS_DIR}/{code}.csv', dtype={'date': str})
-    if len(raw_all) < 60:
-        return [], -1
-    # 今日行已完成且双表日期完整对齐才秒退；仅比较尾日会掩盖历史缺行。
-    t0 = _stored_tail_tdi(KLINE1430_DIR, code)
+    from AshareData.datautils.dataloaders.feature_build import snapshot_tail
     from AshareData.utils.exchanges_utils.a_open import get_trade_date_idx
+    roots = (KLINE_DIR, KLINE1430_DIR)
+    daily_path = Path(DAILY_KLINE_TS_DIR, code+'.csv')
+    t0 = _stored_tail_tdi(KLINE1430_DIR, code)
     if (t0 >= int(get_trade_date_idx(today8))
             and np.array_equal(_stored_tdis(KLINE_DIR, code),
                                _stored_tdis(KLINE1430_DIR, code))):
         return [], t0
-    m15_df = read_kline('m15', code)
+    trusted = snapshot_tail.trusted_history(code, stock, receipt, roots, daily_path)
+    minutes = snapshot_tail.minute_tail(code, today8) if trusted else None
+    m15_df = minutes if minutes is not None else read_kline('m15', code)
     day = m15_df[m15_df['date'].astype(str).str.replace('-', '') == today8]
     bar = pseudo_bar(day.sort_values('time') if len(day) else day)
     if bar is None:
         return [], -1
     o, h, l, c, v, a = bar
+    raw_all = pd.read_csv(daily_path, dtype={'date': str})
+    if len(raw_all) < 60:
+        return [], -1
     # 盘后补跑时源表可能已有今日终值，昨收必须取严格早于今天的行。
     raw_hist = raw_all[raw_all['date'].str.replace('-', '') < today8]
     if not len(raw_hist):
@@ -399,20 +416,18 @@ def c1430_today_code(code, today8, lim_up=None):
     raw_ext = _with_today(raw_all, raw_row)
     qfq_ext = _with_today(qfq_all, qfq_row)
 
-    code_outer = code
-    orig = feature_calc.read_kline
-
-    def _wrapped(kline_type='daily', code=None, end_date=None, **kw):
-        df = orig(kline_type, code, end_date, **kw)
-        if kline_type == 'daily' and code == code_outer and len(df):
-            df = _with_today(df, qfq_row)
-        return df
-
-    feature_calc.read_kline = _wrapped
-    try:
-        df_full, force = build_merged_feature(code, rebuild=False)
-    finally:
-        feature_calc.read_kline = orig
+    if minutes is not None and len(raw_ext) == len(raw_all)+1:
+        cols = _stored_cols(KLINE_DIR)
+        if cols == _stored_cols(KLINE1430_DIR):
+            result = snapshot_tail.try_append(code, today8, raw_ext, qfq_ext, minutes,
+                                              lim_up, roots, cols, _c1430_frame, fresh)
+            if result is not None:
+                return result
+    if minutes is not None:
+        m15_df = read_kline('m15', code)
+    # The repair path retains the full date-axis and drift checks. Reuse both
+    # frames instead of temporarily replacing the module's read_kline function.
+    df_full, force = build_merged_feature(code, rebuild=False, frames=(qfq_ext, m15_df))
     if df_full is None or not len(df_full):
         return [], -1
     # 盘中只算今日行（2026-12-04 提速，12.8min→~2min）：历史 1430 行在库且为终值，
@@ -454,6 +469,27 @@ def c1430_today_code(code, today8, lim_up=None):
 
 
 # ---------------- 驱动（--today 全市场） ----------------
+def _snapshot_worker(code, today, stock, receipt):
+    # Limit tables are inherited read-only from the parent. Do not pickle
+    # thousands of full-history slices into the process queue.
+    fresh = {}
+    ud, start = c1430_today_code(code, today, lim_up_for(code), stock, receipt, fresh)
+    return ud, start, fresh.get(code)
+
+
+def _market_ready():
+    """Only reuse the close table if its source universe and output files still match."""
+    from AshareData.datautils.dataloaders.feature_build.build_cache import load, snapshot
+    checkpoint = load(Path(BUILT_DATA_DIR, '.daily/market.json'))
+    key = checkpoint.get('key')
+    if not key or len(key) != 2:
+        return False
+    files = [Path(ROOT, 'market', name) for name in ('meta.json','keys.npy','vals.npy')]
+    if not all(p.is_file() for p in files) or checkpoint.get('output') != snapshot(files):
+        return False
+    return key[1] == snapshot([*Path(DAILY_KLINE_TS_DIR).glob('*.csv'), UPDOWN_PQ])
+
+
 def update_today(today8, codes=None, workers=8):
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -465,13 +501,24 @@ def update_today(today8, codes=None, workers=8):
     ud_all, t0_min, done, skipped = [], None, 0, 0
     t0 = time.time()
     # 预热 _limit_table 后 fork：worker 经 COW 共享全表缓存（同 build_base_feature）
+    from AshareData.paths import BASE_FEATURE_DIR
+    from AshareData.datautils.dataloaders.feature_build.build_cache import load
+    state = load(Path(BASE_FEATURE_DIR, 'daily_state.json'))
+    stocks = state.get('stocks', {})
+    receipts = load(Path(feature_calc.KLINE_DIRS['m15'], '_aux/append_1430.json'))
     stock_utils._limit_table()
+    _lim_up()
+    fresh = {}
+    t1 = time.time()
+    print(f'[c1430-today] 载入基础表 {t1-t0:.2f}s', flush=True)
     with ProcessPoolExecutor(max_workers=workers,
                              mp_context=mp.get_context('fork')) as pool:
-        futs = {pool.submit(c1430_today_code, c, today8, lim_up_for(c)): c
+        futs = {pool.submit(_snapshot_worker, c, today8, stocks.get(c), receipts.get(c)): c
                 for c in codes}
         for i, fut in enumerate(as_completed(futs), 1):
-            ud, t0c = fut.result()
+            ud, t0c, recent = fut.result()
+            if recent is not None:
+                fresh[futs[fut]] = recent
             ud_all.extend(ud)
             if t0c >= 0:
                 t0_min = t0c if t0_min is None else min(t0_min, t0c)
@@ -487,9 +534,18 @@ def update_today(today8, codes=None, workers=8):
     # parquet 本身由每晚全量链的刮取步维护。
     from AshareData.datautils.dataloaders.feature_build.extra_features import (
         publish_updown_npy, build_market_features)
+    t2 = time.time()
+    print(f'[c1430-today] 单票计算 {t2-t1:.2f}s，尾部追加 {len(fresh)} 票', flush=True)
     publish_updown_npy()
-    build_market_features(update=True)
-    n = finish_key_tables(ud_all, t0_min)
+    if not _market_ready():
+        build_market_features(update=True)
+    # A repair can reach beyond the two returned rows. In that case read
+    # complete historical cross sections from the store.
+    from AshareData.utils.exchanges_utils.a_open import get_trade_date_idx
+    if t0_min < get_trade_date_idx(today8)-1:
+        fresh.clear()
+    n = finish_key_tables(ud_all, t0_min, fresh=fresh)
+    print(f'[c1430-today] 汇总 {time.time()-t2:.2f}s', flush=True)
     print(f'[c1430-today] 完成 有行 {done} 票 / 跳过 {skipped} 票（m15 今天不足）'
           f'  键表 {n}  elapsed={time.time() - t0:.0f}s', flush=True)
     return n

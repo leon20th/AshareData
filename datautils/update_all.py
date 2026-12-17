@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""update_all —— 依次更新所有依赖数据（日K（双管线可选）/ 共用 m15 / 停牌名单 / 新闻双源 / 榜单四源 / 特征构建）。
+"""update_all —— 分组并行更新依赖数据（日K（双管线可选）/ 共用 m15 / 停牌名单 / 新闻双源 / 榜单四源 / 特征构建）。
 
 日K 双管线（--daily 切换；默认 tushare）：
   tushare    daily_kline_ts（tushare 官方接口，收费）；停牌名单轨 = tushare suspend_d
@@ -17,7 +17,8 @@ m15 两管线共用一套（m15_kline_ts；新浪+baostock；kline_scripts/m15/u
   6) 公告        巨潮资讯（自动：空库自举从 2020-01-01；有库增量，下界 = 上次已见最新日
                  − 7 天，往回覆盖一段防迟到公告；重复抓靠 announcementId 去重 ⇒ 幂等。
                  服务端限流约 9 req/s，默认 5 并发 × 0.7s ≈ 6 req/s ⇒ 全市场一轮约 15 min）
-  7) 特征构建    base_feature（自增量；读口随 --daily）
+  7) 全市场基本面、新闻和公告事件预处理
+  8) 特征构建    base_feature（自增量；读口随 --daily）
 
 约定：
   - 空库一律从 2020-01-01 起；各步幂等，可随时中断重跑（缺口/断点驱动）
@@ -32,6 +33,7 @@ m15 两管线共用一套（m15_kline_ts；新浪+baostock；kline_scripts/m15/u
   python AshareData/datautils/update_all.py --retry 1        # 每步仅重试 1 次
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -44,7 +46,7 @@ ROOT = os.path.dirname(ASHARE)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from AshareData.paths import DAILY_KLINE_TS_DIR, M15_KLINE_TS_DIR
+from AshareData.paths import BUILT_DATA_DIR, DAILY_KLINE_TS_DIR, M15_KLINE_TS_DIR
 
 PY = sys.executable
 D = f'{ASHARE}/datautils'
@@ -84,10 +86,18 @@ def plan_steps(daily='tushare'):
         ('longhu', '榜单·龙虎榜（同花顺）', [PY, '-u', f'{D}/regime_scripts/scrap_longhu.py']),
         ('cninfo', '公告·巨潮资讯（自动）', [PY, '-u', f'{D}/regime_scripts/scrap_cninfo.py']),
         ('sina_text', '公告·新浪 HTML 正文', [PY, '-u', f'{D}/regime_scripts/sina_daily.py']),
+        ('fundamentals', '全市场基本面数据', [PY, '-u', f'{D}/market_fundamentals.py']),
+        ('daily_events', '新闻索引与公告事件预处理', [PY, '-u', f'{ROOT}/Lushan/data/daily_events.py']),
         ('text_emb', '新闻及公告正文向量', [PY, '-u', f'{D}/dataloaders/feature_build/build_text_emb.py']),
         ('feature', '特征构建 base_feature', [PY, '-u', f'{D}/dataloaders/feature_build/build_all_feature.py', '--daily-source', daily]),
     ]
+    # Pause only the new body/news encoder while historical HTML is being collected.
+    paused = os.path.isfile(os.path.join(BUILT_DATA_DIR, 'text_emb_v1', 'pause_daily'))
+    if paused:
+        steps = [step for step in steps if step[0] != 'text_emb']
     info = f'管线={daily} | 库状态: ts={ts_n} 只, m15={m15_n} 只'
+    if paused:
+        info += ' | 新闻及公告正文向量已暂停'
     return steps, info
 
 
@@ -120,10 +130,30 @@ def _log_status(line):
         f.write(line + '\n')
 
 
+def execute_steps(steps, run):
+    """Parallelize independent providers. Keep shared cookies and dependent reads ordered."""
+    keyed = {s[0]: (i, s) for i, s in enumerate(steps, 1)}
+    def chain(keys):
+        for key in keys:
+            if key in keyed:
+                run(*keyed[key])
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(chain, ['cls', 'em724']),
+                   pool.submit(chain, ['dietingban', 'zhangtingban', 'longhu', 'kaipanla'])]
+        chain(['v2'])
+        # CNINFO derives its universe from the daily CSV filenames.
+        futures.append(pool.submit(chain, ['cninfo', 'sina_text']))
+        futures.append(pool.submit(chain, ['limit', 'notrade']))
+        chain(['m15'])
+        for future in futures:
+            future.result()
+    chain(['fundamentals', 'daily_events', 'text_emb', 'feature'])
+
+
 def main():
-    ap = argparse.ArgumentParser(description='依次更新所有依赖数据（空库自动从 2020-01-01 起步）')
+    ap = argparse.ArgumentParser(description='分组并行更新依赖数据（空库自动从 2020-01-01 起步）')
     ap.add_argument('--skip', default='',
-                    help='跳过步骤，逗号分隔: v2,limit,m15,notrade,cls,em724,kaipanla,dietingban,zhangtingban,longhu,cninfo,sina_text,text_emb,feature')
+                    help='跳过步骤，逗号分隔: v2,limit,m15,notrade,cls,em724,kaipanla,dietingban,zhangtingban,longhu,cninfo,sina_text,fundamentals,daily_events,text_emb,feature')
     ap.add_argument('--retry', type=int, default=2, help='每步失败重试次数（默认 2，即最多 3 次尝试）')
     ap.add_argument('--daily', default='tushare', choices=['tushare', 'mix'],
                     help='日K 来源管线：tushare（默认，收费源）/ mix（fuyao+baostock 免费源）')
@@ -140,13 +170,15 @@ def main():
     print(f'[update_all] {info}；共 {len(steps)} 步：{[k for k, _, _ in steps]}', flush=True)
     _log_status(f'==== {datetime.now():%F %T} run start（{len(steps)} 步） ====')
     results, t_all = [], time.time()
-    for i, (key, name, cmd) in enumerate(steps, 1):
+    def run(i, step):
+        key, name, cmd = step
         rc, tried, dt = _run_step(cmd, env, name, max(1, a.retry + 1), i, len(steps))
         results.append((key, name, rc, dt, tried))
         status = 'OK' if rc == 0 else f'FAILED rc={rc} x{tried}'
         _log_status(f'{datetime.now():%F %T} {status:>15}  {key:<14}{dt:>8.0f}s  {name}')
         if rc != 0:
             print(f'[ALERT] 步骤失败: {name}（尝试 {tried} 次仍失败 rc={rc}）', flush=True)
+    execute_steps(steps, run)
     print('\n===== update_all 汇总 =====')
     for key, name, rc, dt, tried in results:
         mark = '✔' if rc == 0 else '✘'
