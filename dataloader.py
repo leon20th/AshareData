@@ -627,10 +627,37 @@ class _KlineDataStorage:
         return max(0, lo - self.feature_len - 5), hi
 
 
+@dataclass(frozen=True)
+class WindowOffsets:
+    """同一连续段内的所有窗口共用一个位移，保证跨 epoch 重新定位后仍不重叠。"""
+
+    stock: np.ndarray
+    slack: np.ndarray
+    n_stocks: int
+
+    def shift(self, seed: int, epoch: int) -> np.ndarray:
+        # 同股用同一随机数，按各连续段可用余量缩放。不依赖 sampler 的 shuffle RNG。
+        phase = np.random.default_rng([seed, epoch]).random(self.n_stocks)
+        return (phase[self.stock] * (self.slack + 1)).astype(np.int64)
+
+
+def _tile_windows(valid: np.ndarray, H: int) -> tuple[slice | np.ndarray, np.ndarray | None]:
+    """在每段连续合法的窗口末行中按 H 排列，返回下标和整段可右移的行数。"""
+    if H == 1 or not valid.size:
+        return slice(None), None  # 步长 1，省去全量下标和全零余量表
+    cuts = np.r_[0, np.flatnonzero(np.diff(valid) != 1) + 1, len(valid)]
+    lengths = np.diff(cuts)
+    counts = (lengths + H - 1) // H
+    # 每段首下标 + 段内序号 * H。先分窗再抽样，sample_ratio 不会改变步长。
+    starts = cuts[:-1] - (np.cumsum(counts) - counts) * H
+    idx = np.repeat(starts, counts) + np.arange(counts.sum()) * H
+    return idx, np.repeat((lengths - 1) % H, counts)
+
+
 class _KlineDataset(Dataset):
     """极简 Dataset：stacked 2D numpy 切片 → tensor，一次 copy。
 
-    每个样本 = arr[end - total_len : end, :] 的连续切片，
+    每个样本 = arr[end - total_len + 1 : end + 1, :] 的连续切片，
     由 collate 后统一 to(device)。
 
     fake_target_tail：为「末行日期 = 数据最新日」的股票追加一条虚拟样本，
@@ -656,6 +683,8 @@ class _KlineDataset(Dataset):
         use_traits: bool = False,
         fake_target_tail: bool = False,
         future_span: Optional[int] = None,
+        H: int = 1,
+        l_H: Optional[int] = None,
     ) -> None:
         self.storage = storage
         self.use_pct_rank = use_pct_rank
@@ -665,10 +694,24 @@ class _KlineDataset(Dataset):
         self._fake_tail = bool(fake_target_tail)
         self.feature_len = feature_len
         self.target_horizon = target_horizon
-        # future_span：行携带的未来日数（2026-12-01 解耦）——标签仍取
-        # [feature_len, feature_len+target_horizon)，多出的未来行只供 RL 走查用。
-        # None/0 ⇒ 沿用 target_horizon（旧行为逐位不变）。
-        self.future_span = int(future_span) if future_span else int(target_horizon)
+        # 每个决策对应一行次日目标。旧逐日 agg20 等价于 H=1、l_H=19。
+        # future_span 只兼容旧配置，内部统一按 H + l_H 取数。
+        if not isinstance(H, (int, np.integer)) or H < 1:
+            raise ValueError("H must be a positive integer")
+        # 保留旧无目标预测窗口（只有 feature_len 行）。
+        predict = target_horizon == 0 and not future_span and l_H is None and H == 1
+        if l_H is None:
+            l_H = int(future_span) - H if future_span else max(0, int(target_horizon) - 1)
+        if not isinstance(l_H, (int, np.integer)) or l_H < 0:
+            raise ValueError("l_H must be a non-negative integer")
+        self.H, self.l_H = int(H), int(l_H)
+        if self.H > 1 and self._fake_tail:
+            raise ValueError("fake_target_tail is only valid for daily evaluation")
+        self.future_span = 0 if predict else self.H + self.l_H
+        if future_span and int(future_span) != self.future_span:
+            raise ValueError("future_span must equal H + l_H")
+        if self.l_H + 1 < target_horizon:
+            raise ValueError("l_H must cover the final decision's target_horizon - 1 rows")
         self.total_len = self.feature_len + self.future_span
         self.seed = seed
         self.current_epoch = 0
@@ -722,6 +765,7 @@ class _KlineDataset(Dataset):
         stock_indices: List[int] = []
         intra_offsets: List[int] = []
         date_indices: List[np.ndarray] = []
+        slack: List[np.ndarray] = []
         for i, (code, stacked) in enumerate(storage.code_arrays.items()):
             n = int(stacked.shape[0])
             # valid 指向窗口最后一行（包含），窗口 = [valid-total_len+1, valid+1)
@@ -744,8 +788,15 @@ class _KlineDataset(Dataset):
                 bad = storage._row_bad_cache[bkey] = self._row_bad(stacked, n, need_m15, last_tdi)
             cumbad = np.concatenate(([0], np.cumsum(bad, dtype=np.int64)))
             ok = (cumbad[valid + 1] - cumbad[window_starts]) == 0
+            if self.H > 1:
+                # 各股按交易日对齐。缺整行的区间不可跨越，否则日期分组和位移都会错位。
+                first_dates = stacked[window_starts, self._date_col_idx].astype(np.int64)
+                ok &= dates - first_dates == self.total_len - 1
             valid = valid[ok]
             dates = dates[ok]
+
+            idx, room = _tile_windows(valid, self.H)
+            valid, dates = valid[idx], dates[idx]
 
             # sample_ratio：建完样本池后随机丢弃
             if sample_ratio < 1.0 and valid.shape[0] > 0:
@@ -754,6 +805,8 @@ class _KlineDataset(Dataset):
                 idx = rng.choice(valid.shape[0], size=keep, replace=False)
                 valid = valid[idx]
                 dates = dates[idx]
+                if room is not None:
+                    room = room[idx]
 
             # fake 目标日：该票末行 = 最新数据日 ⇒ 虚拟样本（end=n，窗口 =
             # 最后 total_len-1 行真实 + __getitem__ 伪造目标行；质量口径 = 这 60 行，
@@ -769,6 +822,8 @@ class _KlineDataset(Dataset):
                 dates = np.concatenate((dates, [last_tdi + 1]))
 
             if valid.shape[0] > 0:
+                if room is not None:
+                    slack.append(room)
                 stock_indices.append(np.full(valid.shape[0], i, dtype=np.int64))
                 intra_offsets.append(valid)
                 date_indices.append(dates)
@@ -784,6 +839,13 @@ class _KlineDataset(Dataset):
 
         self._n_samples = int(self._stock_idx.shape[0])
         self._codes = list(storage.code_arrays.keys())
+        self._worker_ends = None
+        self.window_offsets = None
+        if slack:
+            self.window_offsets = WindowOffsets(self._stock_idx, np.concatenate(slack), len(self._codes))
+            self._base_ends = self._intra_offset.copy()
+            self._base_dates = self._sample_dates.copy()
+            self.set_epoch(0)
 
     def _row_bad(self, stacked, n: int, need_m15: bool, last_tdi: int) -> np.ndarray:
         """逐行坏位（isST | isNew | m15 不全）→ (n,) int8。一次窄块 gather，逐位同旧门。
@@ -823,8 +885,12 @@ class _KlineDataset(Dataset):
         return bad
 
     def set_epoch(self, epoch: int, start_offset: int = 0) -> None:
-        # 样本排列不在 dataset 上存状态：由 _epoch_order() 从 (seed, epoch) 纯函数派生，
-        # 主进程 sampler 与任意 worker 进程重算结果逐位一致，天然幂等、无持久 worker 陈旧问题。
+        if self.window_offsets is not None:
+            shift = self.window_offsets.shift(self.seed, epoch)
+            self._intra_offset[:] = self._base_ends + shift
+            self._sample_dates[:] = self._base_dates + shift
+            if self._worker_ends is not None:
+                self._worker_ends.copy_(torch.from_numpy(self._intra_offset))
         self.current_epoch = epoch
         self.order_start = int(start_offset)
 
@@ -835,7 +901,8 @@ class _KlineDataset(Dataset):
         # idx = 绝对样本位（batch_sampler 已在主进程完成 epoch 排列），worker 侧不再二次索引
         pos = int(idx)
         si = int(self._stock_idx[pos])
-        end = int(self._intra_offset[pos])
+        ends = self._worker_ends if self._worker_ends is not None else self._intra_offset
+        end = int(ends[pos])
         stacked = self.storage.code_arrays[self._codes[si]]
         if end >= stacked.shape[0]:        # fake-tail 虚拟样本：末 total_len-1 行真实 + 伪造目标行
             win = np.asarray(stacked[end - self.total_len + 1 : end])
@@ -914,9 +981,9 @@ class _KlineDataset(Dataset):
         return out
 
 
-def _epoch_order(ds: "_KlineDataset") -> np.ndarray:
+def _epoch_order(ds: "_KlineDataset", dtype=np.int64) -> np.ndarray:
     """按 (seed, epoch) 重建样本排列（绝对样本位），纯函数：任何进程任意时刻重算逐位一致。"""
-    order = np.arange(ds._n_samples, dtype=np.int64)
+    order = np.arange(ds._n_samples, dtype=dtype)
     np.random.RandomState(ds.seed + ds.current_epoch).shuffle(order)
     return order[ds.order_start:] if ds.order_start > 0 else order
 
@@ -1081,7 +1148,7 @@ def build_train_and_val_dataloaders(
     config: Optional[KlineDataConfig] = None,
     feature_len: int = 60,
     batch_size: int = 64,
-    target_horizon: int = 1,
+    target_horizon: Optional[int] = None,
     need_cols: Optional[List[str]] = None,
     begin_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -1112,6 +1179,8 @@ def build_train_and_val_dataloaders(
     future_span: Optional[int] = None,
     storage_only: bool = False,
     eval_only: bool = False,
+    H: int = 1,
+    l_H: Optional[int] = None,
 ) -> Tuple[Any, Optional[DataLoader]]:
     """构建训练/验证 DataLoader —— 数据唯一出口。
 
@@ -1125,9 +1194,15 @@ def build_train_and_val_dataloaders(
     pin_memory: DataLoader 锁页拷贝（默认 True=旧逐位）。锁页池在 WSL 映射为
     /dev/zero 常驻 ~5G/进程且不回收；纯同步消费方（.to(dev) 非异步）关掉零损失。
 
-    以下 7 参用于 train/val 异构采样，默认值 = 原逐位行为：
-    train_target_horizon: train 侧独立 horizon（None=沿用 target_horizon）。可传
-      H+1（滑窗多步样本）而 val 仍 1（单步）——两侧窗口长度可不同。
+    训练窗口：每股按 H 个连续次日目标分窗，历史 feature_len 行和额外 l_H 行可重叠。
+      总宽 feature_len + H + l_H。先按完整窗口过滤并分窗，再抽样和按日期组批。
+      各连续段保留最多的完整窗口，余量按股票及 epoch 确定性随机分配给首尾。
+      省略 l_H 时由 future_span - H 或训练 target_horizon - 1 推导。
+      仅指定 H、l_H 时每个位置的目标长度默认为 l_H + 1，全部省略时仍为 1。
+      验证始终逐日取样，宽度仍由 target_horizon / 旧 future_span 指定。
+    以下参数用于 train/val 异构采样，默认值 = 原逐位行为：
+    train_target_horizon: train 侧每个位置独立的标签长度（None=沿用 target_horizon）。
+      例如 train_target_horizon=20 且 target_horizon=1 时，验证侧只取次日目标。
     train_data_transform / val_data_transform: 分侧 transform，覆盖 data_transform
       （None=沿用）——同一 batch 级插桩点，两侧可异构。
     train_drop_last: 仅 train 侧 sampler（用于要求 train 每批满 B 的场景）。
@@ -1162,18 +1237,24 @@ def build_train_and_val_dataloaders(
     split_date = int(split_train_and_val_date)
     next_trade_date = storage.get_next_trade_date(end_date)
 
+    if target_horizon is None:
+        if l_H is not None and not isinstance(l_H, (int, np.integer)):
+            raise ValueError("l_H must be a non-negative integer")
+        target_horizon = 1 if l_H is None else l_H + 1
     train_th = target_horizon if train_target_horizon is None else int(train_target_horizon)
     tr_tf = data_transform if train_data_transform is None else train_data_transform
     v_tf = data_transform if val_data_transform is None else val_data_transform
     v_sort = sort_by_date if val_sort_by_date is None else bool(val_sort_by_date)
     v_group = group_by_date if val_group_by_date is None else bool(val_group_by_date)
 
+    if not eval_only and H != 1 and intra_day_repeat != 1:
+        raise ValueError("intra_day_repeat would repeat the same H windows")
     train_ds = None if eval_only else _KlineDataset(
         storage, target_horizon=train_th, feature_len=feature_len,
         sample_ratio=train_sample_ratio, target_begin=begin_date, target_end=split_date,
         need_m15=need_m15, use_pct_rank=use_pct_rank, use_longhu=use_longhu,
         use_event=use_event, use_traits=use_traits,
-        future_span=future_span,
+        future_span=future_span, H=H, l_H=l_H,
     )
     val_ds = _KlineDataset(
         storage, target_horizon=target_horizon, feature_len=feature_len,
@@ -1189,6 +1270,9 @@ def build_train_and_val_dataloaders(
 
     vbs = int(val_batch_size) if val_batch_size else int(batch_size)
     vnw = int(val_num_workers) if val_num_workers is not None else int(num_workers)
+    if train_ds is not None and train_ds.window_offsets is not None and num_workers > 0:
+        # 持久 worker 从共享末行表取窗口，日期组与 shuffle 仍只在主进程计算。
+        train_ds._worker_ends = torch.tensor(train_ds._intra_offset).share_memory_()
     cf_tr = None if tr_tf is None else _TransformCollate(tr_tf)
     cf_v = None if v_tf is None else _TransformCollate(v_tf)
     # sampler 按侧独立判定：train 仅看 train 的 sort/group，val 仅看 v_sort/v_group。

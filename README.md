@@ -60,6 +60,30 @@ from AshareData.paths import BASE_FEATURE_DIR
 from AshareData.dataloader import KlineDataConfig, build_train_and_val_dataloaders
 ```
 
+## 训练窗口
+
+同一只股票在一个 epoch 内按 `H` 个连续决策位置分窗。相邻窗口的决策位置互不重叠，历史输入和末尾供标签或走查使用的 `l_H` 行可以重叠。总行数为 `feature_len + H + l_H`。每个决策位置已包含一行次日目标，因此 20 日标签只需额外 19 行。
+
+| 训练配置 | H | l_H | 每个样本的行数（历史 60 日） |
+|---|---:|---:|---:|
+| 逐日次日目标 | 1 | 0 | 61 |
+| 逐日 agg20 | 1 | 19 | 80 |
+| 逐日 agg20，额外走查到第 32 日 | 1 | 31 | 92 |
+| 连续 50 个 agg20 | 50 | 19 | 129 |
+
+```python
+train, val = build_train_and_val_dataloaders(
+    feature_len=60, H=50, l_H=19, group_by_date=True,
+)
+train.dataset.set_epoch(0)
+dates = next(iter(train))["trade_date_idx"]
+label_dates = dates[:, 60:].unfold(1, 20, 1)  # (B, 50, 20)
+```
+
+加载器返回原始列。对第 `h` 个位置，历史取 `[h, h+60)`，标签取 `[h+60, h+80)`。下游负责计算标签。仅传 `H, l_H` 时每个位置的标签长度默认为 `l_H + 1`。若尾部还需要走查，可独立指定 `target_horizon=20`。旧配置省略 `H, l_H` 时仍按日采样，自动从 `future_span` 或 `target_horizon` 推导尾长。
+
+训练侧先过滤整窗质量并在每段连续有效数据中保留尽可能多的完整窗口，再按比例抽样。`group_by_date=True` 按窗口末日组批，批内各位置的日期对齐。调用 `train.dataset.set_epoch(epoch)` 后，首尾余量按股票和 epoch 重新分配，相同种子与 epoch 可复现。验证侧始终逐日采样。
+
 ## 依赖与外部文件
 
 - Python 3.9+（依赖只设下限，`pip` 自动选择与当前解释器兼容的版本，不要求固定 Python 版本；仅 `pandas` 带 `<3` 上限，以保证各机器写出的数据 dtype 一致）；依赖清单见 `requirements.txt`（`setup.sh` 自动安装）：`pandas`、`pyarrow`、`polars`、`numpy`、`tqdm`、`selenium`、`baostock`、`openpyxl`、`pypinyin`（可选）、`tushare`、`torch`/`torchvision`（滑块定位模型）、`huggingface-hub`（外部模型下载）、`openai`（KPL 细分/行级映射，DeepSeek 协议）、`sentence-transformers`（题材理由嵌入）。
